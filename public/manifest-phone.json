@@ -1,8 +1,8 @@
 {
-  "name": "Sonos Panel (Phone)",
-  "short_name": "Sonos",
+  "name": "Sonos Panel",
+  "short_name": "Sonos Panel",
   "description": "Touch panel control for a whole-house Sonos system",
-  "start_url": "/phone",
+  "start_url": "/phone?app=1",
   "scope": "/",
   "display": "fullscreen",
   "orientation": "portrait",

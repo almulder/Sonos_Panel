@@ -118,6 +118,7 @@ const PhoneLayout = (() => {
     try { start = sessionStorage.getItem('phonePane') || 'playing'; } catch (err) { /* private mode */ }
     show(PANES.some((p) => p.id === start) ? start : 'playing');
     setupInstall();
+    setupFullscreen();
   }
 
   // ---------------- Install as an app ----------------
@@ -133,18 +134,50 @@ const PhoneLayout = (() => {
   // Hidden once installed (running from the home screen) or dismissed.
   const DISMISS_KEY = 'phoneInstallDismissed';
 
+  // The home-screen icon opens /phone?app=1 (manifest-phone.json), so a
+  // launch from it is recognisable even when Chrome opened it in a plain
+  // browser tab -- which it does for an icon added from an http address,
+  // ignoring the manifest's "fullscreen".
+  const launchedFromIcon = new URLSearchParams(location.search).has('app');
+
   function isInstalled() {
-    return matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || navigator.standalone === true;
+    return launchedFromIcon || navigator.standalone === true ||
+      matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
+  }
+
+  // Full screen for home-screen launches the manifest didn't make full
+  // screen: the Fullscreen API hides Chrome's bars and Android's status
+  // and navigation bars. Browsers only allow it from a tap, so the first
+  // tap does it. It stays armed, because Android drops full screen when
+  // the app is switched away from; the next tap brings it back. (iPhone
+  // has no Fullscreen API for pages -- there the apple-* meta tags do it.)
+  function setupFullscreen() {
+    if (!launchedFromIcon || !document.documentElement.requestFullscreen) return;
+    document.addEventListener('click', () => {
+      if (document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches) return;
+      document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+    }, true);
+  }
+  // Once the app has been installed (or opened from its icon), stop
+  // offering it in the browser too -- the phone shares one storage per
+  // address between the icon and the browser.
+  const INSTALLED_KEY = 'phoneAppInstalled';
+  function markInstalled() {
+    try { localStorage.setItem(INSTALLED_KEY, '1'); } catch (err) { /* private mode */ }
   }
   function isDismissed() {
-    try { return localStorage.getItem(DISMISS_KEY) === '1'; } catch (err) { return false; }
+    try {
+      return localStorage.getItem(DISMISS_KEY) === '1' || localStorage.getItem(INSTALLED_KEY) === '1';
+    } catch (err) { return false; }
   }
 
   function setupInstall() {
     if (window.isSecureContext && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
-    if (isInstalled() || isDismissed()) return;
+    if (isInstalled()) { markInstalled(); return; }
+    window.addEventListener('appinstalled', () => { markInstalled(); hideBanner(); });
+    if (isDismissed()) return;
 
     const ua = navigator.userAgent;
     const isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
@@ -165,7 +198,6 @@ const PhoneLayout = (() => {
         }
       });
     });
-    window.addEventListener('appinstalled', hideBanner);
 
     if (isIOS) {
       showBanner({
