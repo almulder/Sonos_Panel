@@ -151,12 +151,47 @@ const PhoneLayout = (() => {
   // tap does it. It stays armed, because Android drops full screen when
   // the app is switched away from; the next tap brings it back. (iPhone
   // has no Fullscreen API for pages -- there the apple-* meta tags do it.)
+  //
+  // That tap is caught by a see-through cover with a "Tap anywhere for
+  // full screen" hint, so it can't also press whatever button was under
+  // the finger (play, a room...). Chrome opens icons installed from the
+  // panel's http address as a normal tab (Google builds the installed app
+  // for https only), so on those phones this is what gives full screen.
   function setupFullscreen() {
     if (!launchedFromIcon || !document.documentElement.requestFullscreen) return;
-    document.addEventListener('click', () => {
-      if (document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches) return;
-      document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
-    }, true);
+    let cover = null;
+
+    function isFull() {
+      return !!document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches;
+    }
+    function removeCover() {
+      if (cover) { cover.remove(); cover = null; }
+    }
+    function showCover() {
+      if (cover || isFull()) return;
+      cover = document.createElement('button');
+      cover.type = 'button';
+      cover.className = 'fullscreencover';
+      cover.setAttribute('aria-label', 'Tap for full screen');
+      cover.innerHTML = '<span class="fullscreencover__hint">Tap anywhere for full screen</span>';
+      cover.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        removeCover();
+        document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+      });
+      document.body.appendChild(cover);
+    }
+
+    // Back again whenever full screen ends: switching apps, the back
+    // gesture, or turning the screen off.
+    document.addEventListener('fullscreenchange', () => {
+      if (isFull()) removeCover(); else showCover();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') showCover();
+    });
+    showCover();
   }
   // Once the app has been installed (or opened from its icon), stop
   // offering it in the browser too -- the phone shares one storage per

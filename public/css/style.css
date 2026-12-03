@@ -2710,3 +2710,29 @@ html.phone .roomrow__volvalue { min-width: 2ch; text-align: right; font-size: 12
 html.phone .app[data-phone-pane="playing"] .content { overflow-y: auto; }
 html.phone .app[data-phone-pane="playing"] .sonostop,
 html.phone .app[data-phone-pane="playing"] .view--sonos { flex-shrink: 0; min-height: min-content; }
+
+/* --- Tap for full screen (phone.js, home-screen launches) ---
+   See-through cover over the whole page so the tap that enters full
+   screen can't also press a button underneath. */
+.fullscreencover {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: rgba(10, 12, 14, 0.45);
+  -webkit-tap-highlight-color: transparent;
+}
+.fullscreencover__hint {
+  padding: 14px 22px;
+  border-radius: 28px;
+  background: var(--panel-raised);
+  border: 1px solid var(--accent);
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
