@@ -228,6 +228,16 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.2 - Dec 02, 2026
+
+- **"Tap anywhere for full screen"**: on some Android phones Chrome
+  installs the panel as an app built for https only, and then opens it
+  from the home screen as a normal browser tab (the panel runs on
+  plain http). When that happens the phone app now shows a clear
+  "Tap anywhere for full screen" message over the page; one tap goes
+  full screen without also pressing whatever button was underneath.
+  Phones that already open full screen never see it
+
 ### Updated: v0.24.1 - Dec 02, 2026
 
 - **Phone app named "Sonos Panel"** (was "Sonos", easy to mix up with
