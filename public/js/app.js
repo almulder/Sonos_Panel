@@ -137,7 +137,9 @@
     await SonosView.init();
     RefreshControls.showPendingResult();
     connectSocket();
-    Screensaver.init(config.screensaverTimeoutMs);
+    // A phone turns its own screen off; the bouncing-art screensaver is
+    // for the always-on wall panel.
+    if (!(window.PhoneLayout && PhoneLayout.isPhone)) Screensaver.init(config.screensaverTimeoutMs);
   }
 
   init();

@@ -21,15 +21,32 @@ const VolumeRail = (() => {
 
   function render() {
     const displayValue = muted ? 0 : value;
-    fill.style.height = `${displayValue}%`;
-    thumb.style.bottom = `${displayValue}%`;
+    // Vertical on the panel; the phone layout lays the same rail
+    // across the bottom of the screen, so fill and thumb go sideways.
+    if (isHorizontal()) {
+      fill.style.height = '';
+      thumb.style.bottom = '';
+      fill.style.width = `${displayValue}%`;
+      thumb.style.left = `${displayValue}%`;
+    } else {
+      fill.style.width = '';
+      thumb.style.left = '';
+      fill.style.height = `${displayValue}%`;
+      thumb.style.bottom = `${displayValue}%`;
+    }
     valueLabel.textContent = muted ? 'MUTE' : String(Math.round(value));
     muteBtn.classList.toggle('is-muted', muted);
   }
 
-  function percentFromPointer(clientY) {
+  function isHorizontal() {
+    return document.documentElement.classList.contains('phone');
+  }
+
+  function percentFromPointer(e) {
     const rect = track.getBoundingClientRect();
-    const ratio = 1 - (clientY - rect.top) / rect.height;
+    const ratio = isHorizontal()
+      ? (e.clientX - rect.left) / rect.width
+      : 1 - (e.clientY - rect.top) / rect.height;
     return Math.max(0, Math.min(100, Math.round(ratio * 100)));
   }
 
@@ -45,13 +62,13 @@ const VolumeRail = (() => {
       muted = false;
       if (onMuteCallback) onMuteCallback(false);
     }
-    value = percentFromPointer(e.clientY);
+    value = percentFromPointer(e);
     render();
   }
 
   function handlePointerMove(e) {
     if (!dragging) return;
-    value = percentFromPointer(e.clientY);
+    value = percentFromPointer(e);
     render();
   }
 
@@ -98,3 +115,5 @@ const VolumeRail = (() => {
     }
   };
 })();
+
+window.VolumeRail = VolumeRail;

@@ -228,6 +228,24 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.0 - Dec 02, 2026
+
+- **Phone version**: open the panel's normal address on a phone and it
+  switches to a layout made for a portrait phone screen. The bottom
+  tabs are **Playing** (big cover, track info, play controls, sleep
+  timer), **Rooms** (rooms, volumes, groups) and **Music** (Sources and
+  Queue). A mini player shows what's on from Rooms and Music, and the
+  volume bar runs along the bottom on every screen. Same features as
+  the panel; the wall panel and tablets keep the current layout.
+  `/phone` and `/panel` force one layout or the other
+- **Install as an app**: on a phone, a banner offers to put the panel
+  on the home screen so it opens full screen. iPhone: Share -> Add to
+  Home Screen. Android Chrome only offers Install on https addresses,
+  so on the panel's http address the banner lists the one-time Chrome
+  setting that allows it
+- **Volume bar shows the real level on load**: the main volume bar
+  showed "--" until it was touched instead of the room's volume
+
 ### Updated: v0.23.1 - Nov 22, 2026
 
 - **Plex source**: Plex playlists have their own **Plex** row (with

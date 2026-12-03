@@ -2938,3 +2938,5 @@ const SonosView = (() => {
     }
   };
 })();
+
+window.SonosView = SonosView;

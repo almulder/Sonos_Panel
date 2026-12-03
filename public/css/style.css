@@ -2435,3 +2435,278 @@ button:focus-visible,
 ::-webkit-scrollbar-corner {
   background: transparent;
 }
+
+
+/* ---------------------------------------------------------------------
+   Phone layout (v0.24.0)
+   Only under html.phone -- set by the inline script in index.html for
+   /phone, or for a phone-sized touch screen on /. The wall panel never
+   gets it. Same markup and modules as the panel: one pane at a time
+   (Playing / Rooms / Music, picked by the bottom nav in phone.js and
+   stored as data-phone-pane on .app), with a mini player and the volume
+   rail -- laid sideways -- stacked above the nav on every pane.
+--------------------------------------------------------------------- */
+html.phone .app {
+  height: 100vh;
+  height: 100dvh;
+  padding-top: env(safe-area-inset-top);
+}
+html.phone .tabbar,
+html.phone .buildtag,
+html.phone .nowplaying__fullscreen-btn {
+  display: none;
+}
+/* .body's children (content + volume rail) join .app's column so they
+   can be ordered around the mini player and nav. */
+html.phone .body { display: contents; }
+html.phone .content {
+  order: 1;
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px 6px;
+}
+html.phone .miniplayer { order: 2; }
+html.phone .volrail { order: 3; }
+html.phone .phonenav { order: 4; }
+
+/* --- Panes --- */
+html.phone .app[data-phone-pane="playing"] .lowerpanels,
+html.phone .app[data-phone-pane="rooms"] .sonostop,
+html.phone .app[data-phone-pane="rooms"] .sourcepanel,
+html.phone .app[data-phone-pane="music"] .sonostop,
+html.phone .app[data-phone-pane="music"] .roomlist,
+html.phone .app[data-phone-pane="playing"] .miniplayer {
+  display: none;
+}
+html.phone .lowerpanels {
+  margin-top: 0;
+  gap: 0;
+}
+html.phone .lowerpanels .roomlist {
+  border-right: none;
+  padding-right: 0;
+}
+
+/* --- Playing pane: the full-screen "stage" look, sized for portrait --- */
+html.phone .app[data-phone-pane="playing"] {
+  background: radial-gradient(130% 90% at 50% 25%, var(--art-bg, var(--bg)) 0%, var(--bg) 80%);
+}
+html.phone .sonostop {
+  flex: 1;
+  min-height: 0;
+}
+html.phone .nowplaying {
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 18px;
+  padding: 12px 8px;
+  background: transparent;
+  border: none;
+  text-align: center;
+}
+html.phone .nowplaying__art {
+  align-self: center;
+  width: min(78vw, 42dvh);
+  height: min(78vw, 42dvh);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+html.phone .nowplaying__art:not(.nowplaying__art--icon)::before {
+  inset: -14%;
+  border-radius: 24px;
+  filter: blur(36px) saturate(1.5);
+  opacity: 0.8;
+}
+html.phone .nowplaying__body { flex: none; gap: 14px; }
+html.phone .nowplaying__title {
+  font-size: 22px;
+  white-space: normal;
+  line-height: 1.25;
+  max-height: 2.5em;
+  overflow: hidden;
+}
+html.phone .nowplaying__artist { font-size: 15px; }
+html.phone .nowplaying__upnext { font-size: 13px; }
+html.phone .progress { gap: 6px; }
+html.phone .transport {
+  justify-content: center;
+  gap: 26px;
+  margin-right: 0;
+}
+html.phone .transport__btn--big { width: 62px; height: 62px; font-size: 22px; }
+html.phone .transport__btn--big.transport__btn--main { width: 80px; height: 80px; font-size: 28px; }
+html.phone .sleeptimer {
+  top: 4px;
+  right: 4px;
+  bottom: auto;
+}
+
+/* --- Mini player (Rooms and Music panes) --- */
+.miniplayer { display: none; }
+html.phone .miniplayer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 10px 6px;
+  padding: 8px 10px;
+  background: radial-gradient(140% 220% at 0% 50%, var(--art-bg, var(--panel-raised)) 0%, var(--panel-raised) 75%);
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+.miniplayer__art {
+  width: 46px;
+  height: 46px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  background: linear-gradient(135deg, var(--amber-dim), var(--panel));
+  background-size: cover;
+  background-position: center;
+}
+.miniplayer__art--icon {
+  background-size: 70%;
+  background-repeat: no-repeat;
+}
+.miniplayer__text { flex: 1; min-width: 0; }
+.miniplayer__text p {
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.miniplayer__room {
+  font-family: var(--font-label);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+}
+.miniplayer__title { font-size: 15px; font-weight: 600; }
+.miniplayer__artist { font-size: 13px; color: var(--text-dim); }
+.miniplayer__play {
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: none;
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 18px;
+}
+
+/* --- Volume rail, laid across the screen --- */
+html.phone .volrail {
+  width: auto;
+  height: 54px;
+  flex-direction: row;
+  flex-shrink: 0;
+  padding: 0 16px;
+  gap: 14px;
+  border-left: none;
+  border-top: 1px solid var(--divider);
+  background: var(--panel);
+}
+html.phone .volrail__track {
+  flex: 1;
+  width: auto;
+  height: 12px;
+}
+html.phone .volrail__fill {
+  top: 0;
+  bottom: auto;
+  height: 100%;
+  width: 40%;
+}
+html.phone .volrail__thumb {
+  top: 50%;
+  bottom: auto;
+  left: 40%;
+  width: 22px;
+  height: 30px;
+  transform: translate(-50%, -50%);
+}
+html.phone .volrail__value { min-width: 3.2em; text-align: right; }
+
+/* --- Bottom nav --- */
+.phonenav { display: none; }
+html.phone .phonenav {
+  display: flex;
+  flex-shrink: 0;
+  background: var(--panel);
+  border-top: 1px solid var(--divider);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.phonenav__btn {
+  flex: 1;
+  height: 58px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-label);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+.phonenav__icon svg { width: 24px; height: 24px; display: block; }
+.phonenav__btn.is-active { color: var(--accent); }
+
+/* --- Dialogs: stack instead of side by side --- */
+html.phone .groupdialog__left {
+  border-right: none;
+  padding-right: 0;
+  border-bottom: 1px solid var(--divider);
+  padding-bottom: 10px;
+}
+html.phone .groupdialog__sheet { max-height: 92dvh; }
+
+/* --- Room rows: a range input's built-in ~130px width overflowed the
+   100px volume box on a narrow screen; let it shrink to fit instead. --- */
+html.phone .roomrow { padding: 10px 10px; }
+html.phone .roomrow__volwrap { width: 112px; }
+html.phone .roomrow__volslider { width: 0; min-width: 0; }
+html.phone .roomrow__volvalue { min-width: 2ch; text-align: right; font-size: 12px; }
+
+/* --- Install banner (phone.js): offers home-screen install --- */
+.installbanner {
+  order: 0;
+  margin: 8px 10px 0;
+  padding: 12px 14px;
+  background: var(--panel-raised);
+  border: 1px solid var(--accent-dim);
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+.installbanner__text { margin: 0; font-size: 14px; line-height: 1.35; }
+.installbanner__steps {
+  margin: 10px 0 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.installbanner__row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.installbanner__btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 18px;
+  border: 1px solid var(--divider);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+.installbanner__btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+}
+/* Short screens (or the install banner showing): let the Playing pane
+   scroll rather than push the play buttons off the bottom. */
+html.phone .app[data-phone-pane="playing"] .content { overflow-y: auto; }
+html.phone .app[data-phone-pane="playing"] .sonostop,
+html.phone .app[data-phone-pane="playing"] .view--sonos { flex-shrink: 0; min-height: min-content; }

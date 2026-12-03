@@ -2,9 +2,29 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover" />
 <title>Sonos Panel</title>
-<link rel="manifest" href="manifest.json" />
+<link rel="manifest" href="manifest.json" id="manifestLink" />
+<script>
+  // Phone layout switch, decided before anything draws. /phone always
+  // gets it, /panel never does; plain / picks it for touch screens whose
+  // short side is phone-sized (a 7"+ tablet or the wall panel stays on
+  // the panel layout). See js/phone.js and the "Phone layout" CSS.
+  (function () {
+    var path = location.pathname.replace(/\/+$/, '').toLowerCase();
+    var phone;
+    if (path === '/phone') phone = true;
+    else if (path === '/panel') phone = false;
+    else {
+      var shortSide = Math.min(screen.width, screen.height);
+      phone = shortSide < 600 && matchMedia('(pointer: coarse)').matches;
+    }
+    if (phone) {
+      document.documentElement.classList.add('phone');
+      document.getElementById('manifestLink').href = 'manifest-phone.json';
+    }
+  })();
+</script>
 <link rel="icon" href="icons/app-icon.png" type="image/png" />
 <link rel="apple-touch-icon" href="icons/icon-192.png" />
 <meta name="theme-color" content="#14181a" />
@@ -220,6 +240,7 @@
   <script src="js/sonosView.js"></script>
   <script src="js/refreshControls.js"></script>
   <script src="js/screensaver.js"></script>
+  <script src="js/phone.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

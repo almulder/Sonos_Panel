@@ -130,6 +130,16 @@ app.set('json replacer', artProxy.jsonReplacer);
 // wall tablet kept running week-old sonosView.js after a container
 // update and rendered the new Local Library source as an empty
 // streaming service (found the hard way in v0.5.0 testing).
+// /phone always opens the phone layout and /panel always the wall-panel
+// one (plain / picks by screen size) -- same page either way; the inline
+// script at the top of index.html reads the path. No trailing slash, so
+// the page's relative css/ and js/ links still resolve from the root.
+app.get(['/phone', '/panel'], (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+});
+app.get(['/phone/', '/panel/'], (req, res) => res.redirect(301, req.path.replace(/\/+$/, '')));
+
 app.use(express.static(path.join(__dirname, '..', 'public'), {
   etag: true,
   lastModified: true,

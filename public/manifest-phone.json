@@ -1,0 +1,42 @@
+{
+  "name": "Sonos Panel (Phone)",
+  "short_name": "Sonos",
+  "description": "Touch panel control for a whole-house Sonos system",
+  "start_url": "/phone",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#14181a",
+  "theme_color": "#14181a",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "id": "/phone",
+  "display_override": [
+    "fullscreen",
+    "standalone"
+  ]
+}
