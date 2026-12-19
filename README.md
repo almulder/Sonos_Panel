@@ -228,6 +228,11 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.4 - Dec 19, 2026
+
+- **Quieter log**: a room that won't report its sleep timer (UPnP
+  error 800) is now noted once instead of on every refresh
+
 ### Updated: v0.24.3 - Dec 19, 2026
 
 - **Fewer skipped tracks with big Plex libraries**: Plex playlists were

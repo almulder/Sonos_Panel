@@ -637,6 +637,22 @@ function markEventTransportStale(device, name, why, untilField) {
 // between -- but re-asked at least once a minute while a timer exists,
 // since whether Sonos keeps counting while paused isn't confirmed.
 // Generation "0" = no timer has been set since the speaker started.
+// Some rooms answer GetRemainingSleepTimerDuration with UPnP error 800
+// every time (seen on "Albert's Office"); it means no sleep timer can be
+// read there, not that the room is down. Logged once per room, not on
+// every poll.
+const sleepTimer800Logged = new Set();
+function warnSleepTimerFailed(roomName, err) {
+  const msg = String(err && err.message || err);
+  if (/<errorCode>800<\/errorCode>/.test(msg)) {
+    if (sleepTimer800Logged.has(roomName)) return;
+    sleepTimer800Logged.add(roomName);
+    debugLog.warn('sonos', `${roomName} won't report its sleep timer (UPnP error 800); showing none there. Logged once.`);
+    return;
+  }
+  debugLog.warn('sonos', `GetRemainingSleepTimerDuration() failed for ${roomName}: ${msg}`);
+}
+
 const SLEEP_TIMER_RECHECK_MS = 60 * 1000;
 const sleepTimerByDevice = new WeakMap(); // device -> { gen, remaining, at }
 async function sleepTimerFromEvents(device, ev, roomName) {
@@ -655,7 +671,7 @@ async function sleepTimerFromEvents(device, ev, roomName) {
     if (gen !== undefined) sleepTimerByDevice.set(device, { gen, remaining, at: Date.now() });
     return remaining;
   } catch (err) {
-    debugLog.warn('sonos', `GetRemainingSleepTimerDuration() failed for ${roomName}: ${err.message}`);
+    warnSleepTimerFailed(roomName, err);
     return 0;
   }
 }
@@ -2111,7 +2127,7 @@ async function getNowPlaying(roomName) {
         return false;
       }),
       device.avTransportService().GetRemainingSleepTimerDuration().then((r) => parseHmsToSeconds(r.RemainingSleepTimerDuration)).catch((err) => {
-        debugLog.warn('sonos', `GetRemainingSleepTimerDuration() failed for ${roomName}: ${err.message}`);
+        warnSleepTimerFailed(roomName, err);
         return 0;
       })
     ]);
