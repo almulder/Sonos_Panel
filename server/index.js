@@ -1009,9 +1009,11 @@ async function main() {
   // Before the scanner: whether ffmpeg is there decides which files it
   // indexes.
   if (localLibrary.isEnabled()) transcoder.init();
-  // Plex playlists are matched against the index, so each finished scan
-  // (startup, scheduled, manual) re-syncs them -- that's also how the
-  // first sync after boot happens.
+  // Plex playlists are matched against the index. The startup scan and a
+  // manual one (Sources refresh) re-sync them -- that's also how the first
+  // sync after boot happens. A scheduled scan doesn't (v0.24.3); if it
+  // added or removed files it only flags the library as changed, so the
+  // next sync matches every playlist again.
   let lastScanState = 'idle';
   const scannerReady = localScanner.init({
     onProgress: (progress) => {
@@ -1021,8 +1023,11 @@ async function main() {
       const finished = lastScanState !== 'idle' && progress.state === 'idle';
       lastScanState = progress.state;
       if (finished && plexPlaylists.isEnabled()) {
-        const why = progress.lastScan && progress.lastScan.reason;
-        plexPlaylists.sync(why ? `after ${why} scan` : 'after scan').catch(() => {});
+        const last = progress.lastScan || {};
+        if ((last.tracksAdded || 0) + (last.tracksRemoved || 0) > 0) plexPlaylists.markLibraryChanged();
+        if (last.reason !== 'scheduled') {
+          plexPlaylists.sync(last.reason ? `after ${last.reason} scan` : 'after scan').catch(() => {});
+        }
       }
     }
   });

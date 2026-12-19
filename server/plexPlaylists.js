@@ -11,9 +11,12 @@
 // added to a Sonos playlist.
 //
 // Plex stays the master copy: playlists are edited in Plex, and this
-// module mirrors them (read-only) at startup, after every library scan
-// (so the RESCAN_SCHEDULE covers it), every SYNC_INTERVAL_MS, and when
-// the Sources refresh button is tapped.
+// module mirrors them (read-only) when the panel starts (after its
+// startup scan) and when the Sources refresh button is tapped -- nothing
+// else. Until v0.24.3 it also re-synced every 15 minutes and after
+// scheduled scans; with a big library (390,000+ playlist tracks) each of
+// those runs coincided with speakers timing out and skipping tracks.
+// Each sync also only re-reads the playlists Plex reports as changed.
 //
 // REQUIREMENT: Plex must read the same music files that are mounted at
 // the panel's Music Path. The folder names can differ -- Plex might see
@@ -49,15 +52,17 @@ const PLEX_PATH_PREFIXES = String(process.env.PLEX_PATH_PREFIX || '')
 
 const REQUEST_TIMEOUT_MS = 20000;
 const ITEMS_PAGE_SIZE = 500;
-// Picks up playlist edits made in Plex without anyone tapping refresh.
-const SYNC_INTERVAL_MS = 15 * 60 * 1000;
 // How many unmatched track names make it into the log per sync -- enough
 // to spot a path problem without flooding the log on a big mismatch.
 const UNMATCHED_LOG_SAMPLE = 5;
 
 let db = null;
 let stmts = null;
-let syncTimer = null;
+// Set when a library scan added or removed files: the next sync matches
+// every playlist again, because a reused match could point at a file
+// that moved. Cleared when a sync starts; set again if it fails.
+let libraryChangedSinceSync = false;
+function markLibraryChanged() { libraryChangedSinceSync = true; }
 let syncInFlight = null; // the running sync's promise, shared by callers
 // Plex-side folders that map to the Music Path root, learned from
 // tracks whose paths matched (or PLEX_PATH_PREFIX). A Plex music library
@@ -132,17 +137,20 @@ function init(database) {
       WHERE title = ?
         AND (album_artist = ? COLLATE NOCASE OR artist = ? COLLATE NOCASE)
       LIMIT 20`),
-    clearPlaylists: db.prepare('DELETE FROM plex_playlists'),
-    clearTracks: db.prepare('DELETE FROM plex_playlist_tracks'),
-    insertPlaylist: db.prepare(`
+    listPlaylistIds: db.prepare('SELECT id FROM plex_playlists'),
+    deletePlaylist: db.prepare('DELETE FROM plex_playlists WHERE id = ?'),
+    clearPlaylistTracks: db.prepare('DELETE FROM plex_playlist_tracks WHERE playlist_id = ?'),
+    maxPosition: db.prepare('SELECT MAX(position) AS m FROM plex_playlist_tracks WHERE playlist_id = ?'),
+    clearPositionRange: db.prepare('DELETE FROM plex_playlist_tracks WHERE playlist_id = ? AND position >= ? AND position < ?'),
+    upsertPlaylist: db.prepare(`
       INSERT INTO plex_playlists (id, title, smart, position, plex_count, matched_count)
-      VALUES (@id, @title, @smart, @position, @plex_count, @matched_count)`),
+      VALUES (@id, @title, @smart, @position, @plex_count, @matched_count)
+      ON CONFLICT(id) DO UPDATE SET title = excluded.title, smart = excluded.smart, position = excluded.position,
+        plex_count = excluded.plex_count, matched_count = excluded.matched_count`),
     insertTrack: db.prepare('INSERT INTO plex_playlist_tracks (playlist_id, position, path) VALUES (?, ?, ?)')
   };
   const existing = db.prepare('SELECT COUNT(*) AS c FROM plex_playlists').get().c;
   debugLog.info('plex', `Plex playlists enabled: ${PLEX_URL} (${existing} playlist(s) from the last sync; path prefix ${PLEX_PATH_PREFIXES.length ? `"${PLEX_PATH_PREFIXES.join('; ')}" (PLEX_PATH_PREFIX)` : 'auto-detect'})`);
-  syncTimer = setInterval(() => { sync('interval').catch(() => {}); }, SYNC_INTERVAL_MS);
-  if (syncTimer.unref) syncTimer.unref();
   return true;
 }
 
@@ -178,7 +186,12 @@ async function fetchPlaylists() {
     .map((p) => ({
       id: String(p.ratingKey),
       title: String(p.title || 'Untitled'),
-      smart: p.smart === true || p.smart === 1 || p.smart === '1'
+      smart: p.smart === true || p.smart === 1 || p.smart === '1',
+      // Change markers: an unchanged playlist isn't fetched or matched again
+      // (see runSync). Smart playlists can change without updatedAt moving,
+      // so they're always fetched.
+      updatedAt: Number(p.updatedAt) || 0,
+      leafCount: Number(p.leafCount) || 0
     }));
 }
 
@@ -301,6 +314,7 @@ function sync(reason) {
       return result;
     })
     .catch((err) => {
+      libraryChangedSinceSync = true; // may be half-saved: match everything next time
       state.lastError = err.message;
       debugLog.warn('plex', `Plex playlist sync failed (${reason}): ${err.message}`);
       return { ok: false, error: err.message };
@@ -309,43 +323,106 @@ function sync(reason) {
   return syncInFlight;
 }
 
+// Lets the event loop run between chunks of synchronous work. Matching
+// and saving a big library (hundreds of thousands of playlist tracks)
+// in one go blocked the whole server for over a minute every sync --
+// long enough for the /stream/ sends to stall and speakers to give up
+// on the playing track and skip to the next one (v0.24.3).
+const YIELD_EVERY = 500;
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+// Per playlist, what the last sync saw and matched: { updatedAt,
+// leafCount, title, smart, plexCount, paths }. A regular playlist whose
+// updatedAt and leafCount are unchanged is reused as-is, unless the
+// library was rescanned since (a scan can add or move files, so 'after
+// scan' syncs match everything again). Kept in memory only, so the
+// first sync after a restart is a full one.
+const lastSeen = new Map();
+
+async function writePlaylistTracks(id, paths) {
+  const top = stmts.maxPosition.get(id).m;
+  for (let lo = 0; top != null && lo <= top; lo += 5000) {
+    stmts.clearPositionRange.run(id, lo, lo + 5000);
+    await yieldToEventLoop();
+  }
+  for (let i = 0; i < paths.length; i += 2000) {
+    const chunk = paths.slice(i, i + 2000);
+    db.transaction(() => chunk.forEach((p, k) => stmts.insertTrack.run(id, i + k, p)))();
+    await yieldToEventLoop();
+  }
+}
+
 async function runSync(reason) {
   const startedMs = Date.now();
+  const fullRematch = libraryChangedSinceSync;
+  libraryChangedSinceSync = false; // a scan finishing mid-sync sets it again
   const lists = await fetchPlaylists();
   const results = [];
   const unmatchedSample = [];
   let plexTracks = 0;
   let matched = 0;
   let pathMatches = 0;
+  let reused = 0;
   for (const list of lists) {
+    const prev = lastSeen.get(list.id);
+    if (!fullRematch && prev && !list.smart && list.updatedAt && prev.updatedAt === list.updatedAt && prev.leafCount === list.leafCount) {
+      reused += 1;
+      plexTracks += prev.plexCount;
+      matched += prev.paths.length;
+      pathMatches += prev.pathMatches;
+      results.push({ ...list, plexCount: prev.plexCount, paths: prev.paths, pathMatches: prev.pathMatches, unchanged: true });
+      continue;
+    }
     const tracks = await fetchPlaylistTracks(list.id);
     const paths = [];
-    for (const t of tracks) {
+    let viaPathCount = 0;
+    for (let n = 0; n < tracks.length; n++) {
+      const t = tracks[n];
       const viaPath = matchByPath(t.file);
       const rel = viaPath || matchByTags(t);
       if (rel) {
         paths.push(rel);
-        if (viaPath) pathMatches += 1;
+        if (viaPath) viaPathCount += 1;
       } else if (unmatchedSample.length < UNMATCHED_LOG_SAMPLE) {
         unmatchedSample.push(`"${t.title}" by ${t.artist || 'unknown'} (${list.title})`);
       }
+      if (n % YIELD_EVERY === YIELD_EVERY - 1) await yieldToEventLoop();
     }
     plexTracks += tracks.length;
     matched += paths.length;
-    results.push({ ...list, plexCount: tracks.length, paths });
+    pathMatches += viaPathCount;
+    const prevPaths = prev ? prev.paths : null;
+    const same = prevPaths && prevPaths.length === paths.length && prevPaths.every((p, i) => p === paths[i]);
+    results.push({ ...list, plexCount: tracks.length, paths, pathMatches: viaPathCount, unchanged: !!same });
+    await yieldToEventLoop();
   }
 
+  // Save: playlist rows in one quick transaction; track lists only for
+  // playlists whose matched paths changed, in chunks with the event loop
+  // free in between. The first sync after a restart has nothing in
+  // lastSeen, so it writes everything once.
+  const keep = new Set(results.map((r) => r.id));
   db.transaction(() => {
-    stmts.clearTracks.run();
-    stmts.clearPlaylists.run();
+    for (const row of stmts.listPlaylistIds.all()) {
+      if (!keep.has(row.id)) { stmts.clearPlaylistTracks.run(row.id); stmts.deletePlaylist.run(row.id); }
+    }
     results.forEach((r, position) => {
-      stmts.insertPlaylist.run({
+      stmts.upsertPlaylist.run({
         id: r.id, title: r.title, smart: r.smart ? 1 : 0, position,
         plex_count: r.plexCount, matched_count: r.paths.length
       });
-      r.paths.forEach((p, i) => stmts.insertTrack.run(r.id, i, p));
     });
   })();
+  let written = 0;
+  for (const r of results) {
+    if (r.unchanged && lastSeen.has(r.id)) continue;
+    await writePlaylistTracks(r.id, r.paths);
+    written += 1;
+  }
+  lastSeen.clear();
+  for (const r of results) {
+    lastSeen.set(r.id, { updatedAt: r.updatedAt, leafCount: r.leafCount, plexCount: r.plexCount, paths: r.paths, pathMatches: r.pathMatches });
+  }
 
   const unmatched = plexTracks - matched;
   state.lastError = null;
@@ -358,7 +435,7 @@ async function runSync(reason) {
     matched,
     unmatched
   };
-  debugLog.info('plex', `Plex playlist sync (${reason}): ${results.length} playlist(s), ${matched} of ${plexTracks} track(s) matched (${pathMatches} by path, ${matched - pathMatches} by tags) in ${state.lastSync.durationSeconds}s`);
+  debugLog.info('plex', `Plex playlist sync (${reason}): ${results.length} playlist(s), ${matched} of ${plexTracks} track(s) matched (${pathMatches} by path, ${matched - pathMatches} by tags) in ${state.lastSync.durationSeconds}s; ${reused} unchanged in Plex, ${written} saved`);
   if (unmatched > 0) {
     debugLog.warn('plex', `${unmatched} Plex track(s) had no matching file in the Music Path and were skipped, e.g. ${unmatchedSample.join('; ')}`);
     if (plexTracks > 0 && matched === 0) {
@@ -381,6 +458,7 @@ function getStatus() {
 module.exports = {
   init,
   sync,
+  markLibraryChanged,
   onSynced,
   isEnabled,
   getStatus,

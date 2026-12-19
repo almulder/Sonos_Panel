@@ -2273,6 +2273,7 @@ async function getNowPlaying(roomName) {
             nextTrack = { title: nextItem.title, artist: nextItem.artist || '' };
           }
           if (state === 'playing') guardQueueAhead(roomName, device, track.uri, trackNo, nextItem);
+          if (state === 'playing') prewarmQueueAhead(roomName, coordName, track.uri, trackNo);
         }
       } catch (err) { /* no next line, no drama */ }
     }
@@ -3237,6 +3238,27 @@ async function skipPastIncompatible(roomName, device, direction) {
     await (direction === 'previous' ? device.previous() : device.next());
   }
   debugLog.warn('sonos', `${direction}(${roomName}): gave up after ${MAX_CONSECUTIVE_SKIPS} consecutive incompatible tracks`);
+}
+
+// Songs that need converting (/transcode/ URIs) are converted ahead of
+// time when they're queued, but only the first 50 of a long queue -- so
+// later in a big playlist the speaker could reach one that wasn't ready
+// yet, wait on the conversion, and skip it. Each time a new song starts,
+// the next PREWARM_AHEAD queue entries are converted now if they need it
+// (a no-op for ones already cached). Once per song per room.
+const PREWARM_AHEAD = 5;
+const prewarmAheadKey = new Map(); // room -> "trackNo|uri" last handled
+function prewarmQueueAhead(roomName, coordName, currentUri, trackNo) {
+  if (!localScanner.getDatabase()) return;
+  const key = `${trackNo}|${currentUri}`;
+  if (prewarmAheadKey.get(roomName) === key) return;
+  prewarmAheadKey.set(roomName, key);
+  browseContainerPaged(coordName, 'Q:0', trackNo, PREWARM_AHEAD)
+    .then(({ items }) => { for (const it of items || []) if (it && it.uri) transcoder.prewarm(it.uri); })
+    .catch((err) => {
+      prewarmAheadKey.delete(roomName); // try again on the next poll
+      debugLog.warn('sonos', `${roomName}: could not read the next ${PREWARM_AHEAD} queued songs to convert ahead: ${err.message}`);
+    });
 }
 
 // Called from getNowPlaying with what the speaker is on / about to play.

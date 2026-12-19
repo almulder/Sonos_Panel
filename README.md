@@ -228,6 +228,25 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.3 - Dec 19, 2026
+
+- **Fewer skipped tracks with big Plex libraries**: Plex playlists were
+  re-read every 15 minutes and after every library scan. With hundreds
+  of thousands of playlist songs, each run took about 90 seconds, and
+  speakers lost touch with the panel and skipped tracks meanwhile. Plex
+  playlists are now re-read only when the panel starts and when you tap
+  the Sources refresh button
+- **Only changed playlists are re-read**: a refresh skips every
+  playlist Plex reports as unchanged since the last one, so it takes
+  seconds instead of minutes. After a library scan finds new or
+  removed files, the next refresh checks every playlist again. The
+  matching also pauses regularly so music keeps streaming while it runs
+- **Next 5 songs converted ahead**: songs the panel has to convert for
+  Sonos were converted when queued, but only the first 50 of a long
+  queue. Now, each time a song starts, the next 5 in the queue are
+  converted if they aren't ready yet, so the speaker doesn't reach one
+  mid-conversion and skip it
+
 ### Updated: v0.24.2 - Dec 02, 2026
 
 - **"Tap anywhere for full screen"**: on some Android phones Chrome
@@ -964,9 +983,11 @@ still not found is skipped and counted, and the log names a few. If
 nothing matches at all, set `PLEX_PATH_PREFIX` to the folder Plex
 uses for your music.
 
-Playlists are re-read at startup, after every library scan (including
-the `RESCAN_SCHEDULE` ones), every 15 minutes, and when you tap the
-Sources refresh button. They're read-only in the panel: to change one,
+Playlists are re-read when the panel starts and when you tap the
+Sources refresh button (not on a timer, and not after `RESCAN_SCHEDULE`
+scans). A refresh only re-reads the playlists Plex reports as changed,
+unless a library scan found new or removed files since the last one.
+After editing a playlist in Plex, tap refresh to see it. They're read-only in the panel: to change one,
 edit it in Plex. As with any container, Play queues up to the first
 500 songs.
 
