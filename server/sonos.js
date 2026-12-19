@@ -3566,7 +3566,13 @@ async function fetchContainerRange(roomName, containerId, start, count) {
 // songs after it, then the ones before -- in the background.
 // `index` is the song's position in the container (from the browse
 // page); without it only the first page is searched, as before.
-async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, trackUri, index) {
+// `opts.shuffle`: the playlist's Shuffle button. The whole list (up to
+// QUEUE_WINDOW songs) is shuffled here and queued in that order, starting
+// from its first song, and shuffle is switched on afterwards so the
+// button in the play area shows it. Switching shuffle on before playing
+// didn't work: replacing the queue put the speaker back in order and
+// the playlist started at song 1.
+async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, trackUri, index, opts = {}) {
   if (usingMock) return;
   const device = findDevice(roomName);
   if (!device) return;
@@ -3580,9 +3586,10 @@ async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, t
   let after = [];
   let before = [];
   await guarded(`playPlaylistTrack(${roomName})`, async () => {
-    let at = Number.isInteger(index) && index >= 0 ? index : -1;
-    let probe = at >= 0 ? await fetchContainerRange(roomName, playlistContainerId, at, 1) : null;
-    if (!probe || !probe.tracks[0] || (trackUri && probe.tracks[0].uri !== trackUri)) {
+    let at = opts.shuffle ? 0 : (Number.isInteger(index) && index >= 0 ? index : -1);
+    let probe = opts.shuffle ? await fetchContainerRange(roomName, playlistContainerId, 0, 1) : null;
+    if (!opts.shuffle) probe = at >= 0 ? await fetchContainerRange(roomName, playlistContainerId, at, 1) : null;
+    if (!opts.shuffle && (!probe || !probe.tracks[0] || (trackUri && probe.tracks[0].uri !== trackUri))) {
       // No index, or the list moved since it was shown: find the song in
       // the first page (the old behaviour) or start from the top.
       const first = await fetchContainerRange(roomName, playlistContainerId, 0, 200);
@@ -3593,6 +3600,12 @@ async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, t
     const fromHere = await fetchContainerRange(roomName, playlistContainerId, at, Math.min(QUEUE_WINDOW, Math.max(1, total - at)));
     after = fromHere.tracks.filter((t) => !skipIfIncompatible(`playPlaylistTrack(${roomName})`, t));
     if (after.length === 0) throw new Error(`nothing playable in "${label}"`);
+    if (opts.shuffle) {
+      for (let i = after.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [after[i], after[j]] = [after[j], after[i]];
+      }
+    }
     const startUri = after[0].uri;
     const spare = QUEUE_WINDOW - after.length;
     if (at > 0 && spare > 0) {
@@ -3616,6 +3629,14 @@ async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, t
     await selectQueue(device);
     await device.selectTrack(await queuePositionForPlay(device, roomName, startUri, 1));
     await device.play();
+    if (opts.shuffle) {
+      try {
+        const { repeat } = decomposePlayMode(await device.getPlayMode());
+        await device.setPlayMode(composePlayMode(true, repeat));
+      } catch (err) {
+        debugLog.warn('sonos', `playPlaylistTrack(${roomName}): could not switch shuffle on: ${err.message}`);
+      }
+    }
     roomPlaylistContext.set(roomName, {
       id: playlistContainerId,
       title: playlistTitle || 'Playlist',

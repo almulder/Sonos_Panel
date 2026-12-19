@@ -2466,17 +2466,12 @@ const SonosView = (() => {
       if (first && state.items[0] === first) {
         // A list of songs (playlist, album): replace the queue with the
         // whole list -- big ones start at once and fill in behind.
-        if (withShuffle) {
-          await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/shuffle`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ on: true })
-          });
-        }
+        // Shuffle: the server shuffles the list, starts on its first
+        // song and turns shuffle on (v0.24.5).
         await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/play-playlist-track`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ playlistId: state.containerId, playlistTitle: state.title, uri: first.uri, index: 0 })
+          body: JSON.stringify({ playlistId: state.containerId, playlistTitle: state.title, uri: first.uri, index: 0, shuffle: withShuffle })
         });
       } else {
         await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/queue/add`, {

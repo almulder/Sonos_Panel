@@ -636,7 +636,7 @@ app.post('/api/sonos/room/:room/play-playlist-track', asyncHandler(async (req, r
   // index = the song's position in the container, so big playlists can be
   // queued from there without reading the whole list first.
   const index = Number.isInteger(req.body.index) ? req.body.index : undefined;
-  await sonos.playPlaylistTrack(req.params.room, playlistId, playlistTitle, uri, index);
+  await sonos.playPlaylistTrack(req.params.room, playlistId, playlistTitle, uri, index, { shuffle: req.body.shuffle === true });
   triggerSonosFastPoll([req.params.room]);
   res.json({ ok: true });
 }));

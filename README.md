@@ -228,6 +228,13 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.5 - Dec 19, 2026
+
+- **Shuffle on a playlist or album really shuffles**: the Shuffle
+  button at the top of a playlist or album now shuffles the whole list,
+  starts on a random song and turns shuffle on. Before, it started at
+  song 1 and played in order until you tapped shuffle in the play area
+
 ### Updated: v0.24.4 - Dec 19, 2026
 
 - **Quieter log**: a room that won't report its sleep timer (UPnP
