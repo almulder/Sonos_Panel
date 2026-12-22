@@ -3571,9 +3571,15 @@ async function fetchContainerRange(roomName, containerId, start, count) {
 // from its first song, and shuffle is switched on afterwards so the
 // button in the play area shows it. Switching shuffle on before playing
 // didn't work: replacing the queue put the speaker back in order and
-// the playlist started at song 1.
+// the playlist started at song 1. An artist or genre in the Local Library
+// browses to albums, not songs, so its songs are picked at random straight
+// from the index instead.
 async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, trackUri, index, opts = {}) {
   if (usingMock) return;
+  // A whole artist or genre: always on the group's coordinator, like the
+  // queue-add path its Play button uses.
+  const mixed = opts.shuffle && localBrowse.canShuffleWhole(playlistContainerId);
+  if (mixed) roomName = coordinatorNameFor(roomName);
   const device = findDevice(roomName);
   if (!device) return;
   cancelQueueFill(roomName);
@@ -3587,17 +3593,39 @@ async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, t
   let before = [];
   await guarded(`playPlaylistTrack(${roomName})`, async () => {
     let at = opts.shuffle ? 0 : (Number.isInteger(index) && index >= 0 ? index : -1);
-    let probe = opts.shuffle ? await fetchContainerRange(roomName, playlistContainerId, 0, 1) : null;
+    let probe = opts.shuffle && !mixed ? await fetchContainerRange(roomName, playlistContainerId, 0, 1) : null;
     if (!opts.shuffle) probe = at >= 0 ? await fetchContainerRange(roomName, playlistContainerId, at, 1) : null;
     if (!opts.shuffle && (!probe || !probe.tracks[0] || (trackUri && probe.tracks[0].uri !== trackUri))) {
-      // No index, or the list moved since it was shown: find the song in
-      // the first page (the old behaviour) or start from the top.
-      const first = await fetchContainerRange(roomName, playlistContainerId, 0, 200);
-      at = Math.max(0, first.tracks.findIndex((t) => t.uri === trackUri));
-      probe = first;
+      // No index, or the list moved since it was shown: look around where
+      // the song was, then from the top.
+      const wanted = at;
+      const around = Math.max(0, wanted - 100);
+      at = -1;
+      if (wanted > 0) {
+        const near = await fetchContainerRange(roomName, playlistContainerId, around, 200);
+        const i = near.tracks.findIndex((t) => t.uri === trackUri);
+        if (i >= 0) { at = around + i; probe = near; }
+      }
+      // Every page of a Sonos Playlist; only the first of a local list,
+      // where paging deep holds up the server.
+      const searchMax = String(playlistContainerId).startsWith('L:') ? 200 : QUEUE_WINDOW;
+      for (let from = 0; at < 0 && from < searchMax; from += 200) {
+        const page = await fetchContainerRange(roomName, playlistContainerId, from, 200);
+        const i = page.tracks.findIndex((t) => t.uri === trackUri);
+        if (i >= 0) at = from + i;
+        if (i >= 0 || from === 0) probe = page;
+        if (from + 200 >= page.total) break;
+      }
+      if (at < 0) {
+        // Better to say so than to replace the queue with another song.
+        if (wanted > 0) throw new Error('that song is no longer where it was in the list -- open the list again');
+        at = 0;
+      }
     }
-    const total = probe.total || 0;
-    const fromHere = await fetchContainerRange(roomName, playlistContainerId, at, Math.min(QUEUE_WINDOW, Math.max(1, total - at)));
+    const total = probe ? probe.total || 0 : 0;
+    const fromHere = mixed
+      ? { tracks: await localBrowse.shuffledTracks(playlistContainerId, QUEUE_WINDOW) }
+      : await fetchContainerRange(roomName, playlistContainerId, at, Math.min(QUEUE_WINDOW, Math.max(1, total - at)));
     after = fromHere.tracks.filter((t) => !skipIfIncompatible(`playPlaylistTrack(${roomName})`, t));
     if (after.length === 0) throw new Error(`nothing playable in "${label}"`);
     if (opts.shuffle) {

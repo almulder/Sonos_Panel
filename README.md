@@ -228,6 +228,27 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.7 - Dec 22, 2026
+
+- **Converted songs no longer skipped**: queues and playlists filled
+  before a file was converted for good still play it. Before, the
+  speaker silently skipped those songs
+- **Shuffle works on artists and genres**: it now plays a random mix of
+  all their songs with shuffle on. Before, it played in order and
+  turned shuffle off
+- **Tapping a song far down a long Sonos Playlist** starts that song
+  instead of the first one
+- **No more freeze after a library scan**: the panel stopped responding
+  for up to 20 seconds at the end of every scan
+- **Albums and artists open faster** in big libraries. The first start
+  after updating takes a few seconds longer, once
+- **Sources refresh** no longer reports Plex Playlists as failed when
+  they just take longer than a minute
+- **A missing music share no longer empties the library**: a scan that
+  finds no music, or far less than before, changes nothing and says so
+- **Safer library links**: a crafted address can no longer reach the
+  library database
+
 ### Updated: v0.24.6 - Dec 21, 2026
 
 - **Long Sonos Playlists show every song**: opening a Sonos Playlist

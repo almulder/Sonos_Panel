@@ -252,11 +252,29 @@ const RefreshControls = (() => {
       return null;
     }
     if (!status.plex || !status.plex.enabled) return null;
-    const result = await postJson('/api/local/plex-sync').catch((err) => ({ status: 0, body: { error: err.message } }));
-    if (result.status !== 200) {
-      return { line: `Plex Playlists: failed (${result.body.error || result.status})`, error: true };
+    const previousFinish = status.plex.lastSync ? status.plex.lastSync.finishedAt : null;
+    const start = await postJson('/api/local/plex-sync?wait=0').catch((err) => ({ status: 0, body: { error: err.message } }));
+    if (start.status !== 202) {
+      return { line: `Plex Playlists: failed (${start.body.error || start.status})`, error: true };
     }
-    const b = result.body;
+    // Followed like the scan above: a big library takes minutes.
+    const startedWaiting = Date.now();
+    let b = null;
+    while (!b) {
+      await new Promise((resolve) => setTimeout(resolve, SCAN_POLL_MS));
+      if (Date.now() - startedWaiting > SCAN_WAIT_MAX_MS) {
+        return { line: 'Plex Playlists: still updating -- it carries on in the background' };
+      }
+      let p;
+      try {
+        p = (await (await fetch('/api/local/status')).json()).plex;
+      } catch (err) {
+        continue; // a blip -- keep waiting (bounded above)
+      }
+      if (!p || p.syncing) continue;
+      if (p.lastSync && p.lastSync.finishedAt !== previousFinish) b = p.lastSync;
+      else return { line: `Plex Playlists: failed (${p.lastError || 'the server restarted'})`, error: true };
+    }
     const missing = b.unmatched ? `, ${b.unmatched.toLocaleString()} not found in the library` : '';
     return { line: `Plex Playlists: ${b.playlists} playlist${plural(b.playlists)}, ${b.matched.toLocaleString()} song${plural(b.matched)}${missing}` };
   }

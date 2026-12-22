@@ -341,6 +341,14 @@ function init(options) {
     // v0.21.0: transcode target ("flac:24:48000") for a file Sonos
     // can't play as-is; NULL = plays natively.
     if (!trackCols.includes('transcode')) db.exec('ALTER TABLE tracks ADD COLUMN transcode TEXT');
+    // The browse layer asks by COALESCE(album_artist, '') and
+    // COALESCE(album, ''), which the plain column indexes above can't
+    // answer: opening one album read the whole table. The expressions must
+    // stay spelled exactly like the ones in localBrowse.js. art is in it so
+    // the artist and album lists can be read from the index alone. Built
+    // once, on the first start with this version.
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_tracks_browse
+      ON tracks(COALESCE(album_artist, ''), COALESCE(album, ''), art)`);
     fs.mkdirSync(path.join(DATA_DIR, ART_CACHE_DIRNAME), { recursive: true });
     stmts = {
       getTrack: db.prepare('SELECT mtime_ms, size FROM tracks WHERE path = ?'),
@@ -358,7 +366,7 @@ function init(options) {
           duration_s=excluded.duration_s, mime=excluded.mime, embedded_art=excluded.embedded_art,
           art=excluded.art, transcode=excluded.transcode
       `),
-      unresolvedArt: db.prepare("SELECT path, art, embedded_art FROM tracks WHERE art IS NULL OR art = '' OR art LIKE 'e:%'"),
+      artRowsAfter: db.prepare('SELECT path, art, embedded_art FROM tracks WHERE path > ? ORDER BY path LIMIT 2000'),
       setArt: db.prepare('UPDATE tracks SET art = ? WHERE path = ?'),
       getIncompatibleRow: db.prepare('SELECT mtime_ms, size FROM incompatible WHERE path = ?'),
       touchIncompatible: db.prepare('UPDATE incompatible SET generation = ? WHERE path = ?'),
@@ -367,6 +375,11 @@ function init(options) {
         ON CONFLICT(path) DO UPDATE SET reason=excluded.reason, generation=excluded.generation,
           mtime_ms=excluded.mtime_ms, size=excluded.size
       `),
+      countStaleTracks: db.prepare('SELECT COUNT(*) AS c FROM tracks WHERE generation <> ?'),
+      // Everything below one folder: '0' is the character after '/'.
+      keepTracksUnder: db.prepare("UPDATE tracks SET generation = ? WHERE path >= ? || '/' AND path < ? || '0'"),
+      keepIncompatibleUnder: db.prepare("UPDATE incompatible SET generation = ? WHERE path >= ? || '/' AND path < ? || '0'"),
+      deleteMeta: db.prepare('DELETE FROM meta WHERE key = ?'),
       deleteStaleTracks: db.prepare('DELETE FROM tracks WHERE generation <> ?'),
       deleteStaleIncompatible: db.prepare('DELETE FROM incompatible WHERE generation <> ?'),
       countTracks: db.prepare('SELECT COUNT(*) AS c FROM tracks'),
@@ -435,10 +448,13 @@ function startScheduleTicker() {
 // ---------------------------------------------------------------------
 // Filesystem walk -- enumerate first (so progress has a real total),
 // then process. Hidden files/dirs skipped, same as the browse listing.
+// `unreadable` lists folders that exist but couldn't be read: what the
+// index knows below them is kept, not treated as deleted.
 // ---------------------------------------------------------------------
 async function enumerateFiles() {
   const root = path.resolve(localLibrary.MUSIC_DIR);
   const found = [];
+  const unreadable = [];
   const dirs = [''];
   while (dirs.length > 0) {
     const relDir = dirs.pop();
@@ -446,7 +462,9 @@ async function enumerateFiles() {
     try {
       entries = await fs.promises.readdir(path.join(root, relDir), { withFileTypes: true });
     } catch (err) {
+      if (!relDir) throw new Error(`the music folder could not be read (${err.code || err.message}); the library was left as it was`);
       debugLog.warn('scanner', `cannot read directory "${relDir}": ${err.message}`);
+      if (err.code !== 'ENOENT') unreadable.push(relDir);
       continue;
     }
     for (const ent of entries) {
@@ -465,7 +483,7 @@ async function enumerateFiles() {
       }
     }
   }
-  return found;
+  return { files: found, unreadable };
 }
 
 // Pending writes accumulated between batch commits. Each entry is
@@ -657,24 +675,50 @@ async function processFile(rel, generation, mm) {
 // the cache. Cost: one full-table read plus a readdir per music
 // folder per scan -- seconds at 160k tracks / 13k folders.
 // ---------------------------------------------------------------------
-async function resolveArtPass(mm) {
-  const rows = db.prepare('SELECT path, art, embedded_art FROM tracks').all();
-  if (rows.length === 0) return null;
+//
+// Everything here runs in small steps with the event loop free in
+// between: done in one go it froze the whole server for about 18 s at
+// the end of every scan (40,000 folders), panels and music alike.
+const ART_READ_AHEAD = 16;
+const MAX_BLOCK_MS = 15;
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+async function resolveArtPass(mm, unreadable) {
   const startMs = Date.now();
   const dirs = new Map(); // dirRel -> { rows: [{path, art}], embeddedSample }
-  for (const row of rows) {
-    const dir = dirOf(row.path);
-    let d = dirs.get(dir);
-    if (!d) { d = { rows: [], embeddedSample: null }; dirs.set(dir, d); }
-    d.rows.push(row);
-    if (row.embedded_art === 1 && !d.embeddedSample) d.embeddedSample = row.path;
+  for (let after = ''; ;) {
+    const rows = stmts.artRowsAfter.all(after);
+    if (rows.length === 0) break;
+    after = rows[rows.length - 1].path;
+    for (const row of rows) {
+      const dir = dirOf(row.path);
+      // Folder couldn't be read this time: leave its covers alone.
+      if (unreadable.some((u) => dir === u || dir.startsWith(`${u}/`))) continue;
+      let d = dirs.get(dir);
+      if (!d) { d = { rows: [], embeddedSample: null }; dirs.set(dir, d); }
+      d.rows.push(row);
+      if (row.embedded_art === 1 && !d.embeddedSample) d.embeddedSample = row.path;
+    }
+    await yieldToEventLoop();
   }
+  if (dirs.size === 0) return null;
   const cacheDir = path.join(DATA_DIR, ART_CACHE_DIRNAME);
   const counts = { folders: dirs.size, folderImages: 0, embedded: 0, extracted: 0, none: 0 };
   const updates = [];
   let processedDirs = 0;
   lastProgressLogMs = Date.now();
+  const dirNames = [...dirs.keys()];
+  let lastYieldMs = Date.now();
   for (const [dir, d] of dirs) {
+    // Read the next few folders without blocking; findFolderArt below then
+    // answers from the cache.
+    if (processedDirs % ART_READ_AHEAD === 0) {
+      await Promise.all(dirNames.slice(processedDirs, processedDirs + ART_READ_AHEAD).map(localLibrary.findFolderArtAsync));
+      lastYieldMs = Date.now();
+    } else if (Date.now() - lastYieldMs >= MAX_BLOCK_MS) {
+      await yieldToEventLoop();
+      lastYieldMs = Date.now();
+    }
     let desired = '';
     const folderArt = localLibrary.findFolderArt(dir);
     if (folderArt) {
@@ -713,7 +757,10 @@ async function resolveArtPass(mm) {
     }
   }
   const apply = db.transaction((batch) => { for (const [art, p] of batch) stmts.setArt.run(art, p); });
-  for (let i = 0; i < updates.length; i += 2000) apply(updates.slice(i, i + 2000));
+  for (let i = 0; i < updates.length; i += 500) {
+    apply(updates.slice(i, i + 500));
+    await yieldToEventLoop();
+  }
   const summary = { ...counts, updatedRows: updates.length, durationSeconds: Math.round((Date.now() - startMs) / 1000) };
   if (updates.length > 0 || counts.extracted > 0) {
     debugLog.info('scanner', `Art pass complete in ${summary.durationSeconds}s: ${counts.folderImages} folder image(s), ${counts.embedded} embedded (${counts.extracted} newly extracted), ${counts.none} without art, ${updates.length} row(s) corrected.`);
@@ -734,13 +781,48 @@ function writeIncompatibleFile() {
   debugLog.info('scanner', `${rows.length} incompatible file(s) listed in ${target}`);
 }
 
+// A share that isn't mounted, or a disk missing from the array, looks
+// exactly like deleted music. Throws -- leaving the index as it is --
+// when a scan would shrink the library by more than a quarter. Really
+// deleted that much? Tapping the Sources refresh again and getting the
+// same result goes through (never for an empty folder, see runScan).
+const HOLD_SHRINK_RATIO = 0.25;
+const HOLD_SHRINK_MIN = 100;
+function guardAgainstVanishedMusic(generation, rowsBefore) {
+  // A scan cut short by a restart leaves renamed files in the index under
+  // both names, so go by the last finished scan when that was fewer.
+  const known = scanState.lastScan && scanState.lastScan.totalTracksInLibrary;
+  const tracksBefore = known > 0 ? Math.min(rowsBefore, known) : rowsBefore;
+  const stale = stmts.countStaleTracks.get(generation).c;
+  const remaining = stmts.countTracks.get().c - stale;
+  const shrink = tracksBefore - remaining;
+  if (shrink < HOLD_SHRINK_MIN || shrink <= tracksBefore * HOLD_SHRINK_RATIO) {
+    stmts.deleteMeta.run('heldRemaining');
+    return;
+  }
+  const held = stmts.getMeta.get('heldRemaining');
+  if (scanState.reason === 'manual' && held && Math.abs(Number(held.value) - remaining) <= Math.max(10, remaining * 0.01)) {
+    stmts.deleteMeta.run('heldRemaining');
+    debugLog.warn('scanner', `Second scan in a row without ${shrink} of ${tracksBefore} tracks -- removing them from the library`);
+    return;
+  }
+  // Counts as the first warning only if someone sees it: a refresh they
+  // tapped, or one that joined this scan while it ran.
+  if (scanState.reason === 'manual' || scanState.watched) stmts.setMeta.run('heldRemaining', String(remaining));
+  throw new Error(`${shrink.toLocaleString()} of ${tracksBefore.toLocaleString()} tracks are missing from the music folder; nothing was removed. Check the share, or refresh again if you deleted them`);
+}
+
 // ---------------------------------------------------------------------
 // startScan -- kicks off a scan in the background and returns
 // immediately. Only one scan runs at a time.
 // ---------------------------------------------------------------------
 function startScan(reason) {
   if (!db) return { ok: false, error: unavailableReason || 'scanner unavailable' };
-  if (scanState.state !== 'idle') return { ok: false, alreadyScanning: true };
+  if (scanState.state !== 'idle') {
+    if (reason === 'manual') scanState.watched = true;
+    return { ok: false, alreadyScanning: true };
+  }
+  scanState.watched = false;
   scanState.state = 'enumerating';
   scanState.reason = reason || 'manual';
   scanState.startedAt = new Date().toISOString();
@@ -753,10 +835,11 @@ function startScan(reason) {
   scanState.batches = 0;
   scanState.lastError = null;
   runScan().catch((err) => {
+    pendingOps = [];
     scanState.lastError = err.message;
     scanState.state = 'idle';
     debugLog.error('scanner', `scan failed: ${err.message}`);
-    emitProgress({});
+    emitProgress({ failed: true });
   });
   return { ok: true, started: true, reason: scanState.reason };
 }
@@ -775,7 +858,10 @@ async function runScan() {
   // Fresh look at folder images every scan (see clearFolderArtCache).
   localLibrary.clearFolderArtCache();
   const enumerateStartMs = Date.now();
-  const files = await enumerateFiles();
+  const { files, unreadable } = await enumerateFiles();
+  if (files.length === 0 && tracksBefore > 0) {
+    throw new Error('no music files found in the music folder; is the share mounted? The library was left as it was');
+  }
   scanState.total = files.length;
   scanState.state = 'scanning';
   debugLog.info('scanner', `Enumerated ${files.length} candidate file(s) in ${Math.round((Date.now() - enumerateStartMs) / 1000)}s; scanning with concurrency ${PARSE_CONCURRENCY}...`);
@@ -801,9 +887,14 @@ async function runScan() {
   await Promise.all(Array.from({ length: PARSE_CONCURRENCY }, () => worker()));
   commitBatch(generation, true);
 
+  for (const dir of unreadable) {
+    stmts.keepTracksUnder.run(generation, dir, dir);
+    stmts.keepIncompatibleUnder.run(generation, dir, dir);
+  }
+  guardAgainstVanishedMusic(generation, tracksBefore);
   const removedTracks = stmts.deleteStaleTracks.run(generation).changes;
   const removedIncompatible = stmts.deleteStaleIncompatible.run(generation).changes;
-  const artPass = await resolveArtPass(mm);
+  const artPass = await resolveArtPass(mm, unreadable);
   writeIncompatibleFile();
 
   // Tracks are rows keyed by file, so new files are whatever the count
@@ -914,6 +1005,13 @@ function getTranscodeTarget(rel) {
   return row ? row.transcode : null;
 }
 
+// Indexed, and a speaker can play it as it is.
+function playsNatively(rel) {
+  if (!db || !rel) return false;
+  const row = stmts.getTranscode.get(rel);
+  return !!row && !row.transcode;
+}
+
 function getIncompatibleList() {
   if (!db) return [];
   return stmts.listIncompatible.all().map((r) => ({
@@ -931,6 +1029,7 @@ module.exports = {
   getIncompatibleReason,
   getIncompatibleReasonForUri,
   getTranscodeTarget,
+  playsNatively,
   isAvailable,
   // exported for direct testing
   evaluateCompatibility,

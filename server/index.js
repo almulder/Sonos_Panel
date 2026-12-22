@@ -630,13 +630,15 @@ app.post('/api/sonos/room/:room/play-item', asyncHandler(async (req, res) => {
 
 app.post('/api/sonos/room/:room/play-playlist-track', asyncHandler(async (req, res) => {
   const { playlistId, playlistTitle, uri } = req.body;
-  if (!playlistId || !uri) {
+  const shuffle = req.body.shuffle === true;
+  // Shuffling needs no song to start from.
+  if (!playlistId || (!uri && !shuffle)) {
     return res.status(400).json({ error: 'Missing required fields: playlistId, uri' });
   }
   // index = the song's position in the container, so big playlists can be
   // queued from there without reading the whole list first.
   const index = Number.isInteger(req.body.index) ? req.body.index : undefined;
-  await sonos.playPlaylistTrack(req.params.room, playlistId, playlistTitle, uri, index, { shuffle: req.body.shuffle === true });
+  await sonos.playPlaylistTrack(req.params.room, playlistId, playlistTitle, uri, index, { shuffle });
   triggerSonosFastPoll([req.params.room]);
   res.json({ ok: true });
 }));
@@ -779,13 +781,17 @@ app.get('/api/local/status', (req, res) => {
 });
 
 // Re-read the playlists from Plex now (the Sources refresh button calls
-// this after the library rescan). Waits for the sync; a sync already
-// running is joined rather than started twice.
+// this after the library rescan). A sync already running is joined rather
+// than started twice. With ?wait=0 it answers at once and the caller
+// follows /api/local/status: a big library takes longer than a browser
+// request should be left hanging.
 app.post('/api/local/plex-sync', asyncHandler(async (req, res) => {
   if (!plexPlaylists.isEnabled()) {
     return res.status(503).json({ ok: false, error: 'Plex playlists are not enabled' });
   }
-  const result = await plexPlaylists.sync('manual');
+  const running = plexPlaylists.sync('manual'); // never rejects
+  if (req.query.wait === '0') return res.status(202).json({ ok: true, started: true });
+  const result = await running;
   res.status(result.ok ? 200 : 502).json(result);
 }));
 
@@ -841,6 +847,10 @@ app.get('/stream/*', (req, res) => {
   if (badReason) {
     debugLog.warn('stream', `Speaker requested a file the scanner marked incompatible: "${rel}" -- ${badReason}. Sonos will likely refuse or skip it.`);
   }
+  sendLibraryFile(res, abs, rel);
+});
+
+function sendLibraryFile(res, abs, rel) {
   res.sendFile(abs, {
     dotfiles: 'deny',
     headers: { 'Content-Type': localLibrary.contentTypeFor(abs) }
@@ -852,7 +862,7 @@ app.get('/stream/*', (req, res) => {
       res.status(err.statusCode === 404 || err.code === 'ENOENT' ? 404 : 500).end();
     }
   });
-});
+}
 
 // Files Sonos can't play natively (v0.21.0, see transcoder.js): the URL
 // is /transcode/<library path>.flac. The first request converts the
@@ -871,21 +881,42 @@ transcoder.setUriResolver((uri) => {
   if (!m) return null;
   let rel;
   try { rel = decodeURIComponent(m[1]); } catch (err) { return null; }
-  return transcodeJobForRel(rel);
+  return transcodeJobForRel(rel) || transcodeJobForRel(flacTwinOf(rel));
 });
 
+// Speaker queues and saved Sonos Playlists keep the /transcode/ address a
+// song had when it was added. Once the file no longer needs converting
+// (converted in place, or replaced by a .flac of the same name) that
+// address must still play, or the speaker skips the song without a word.
+// Returns the path to send as it is, or null.
+function flacTwinOf(rel) {
+  return rel.replace(/\.[^./]+$/, '.flac');
+}
+function nativeFileForRel(rel) {
+  return [rel, flacTwinOf(rel)].find((r) => localScanner.playsNatively(r)) || null;
+}
+
 app.get('/transcode/*', asyncHandler(async (req, res) => {
-  if (!localLibrary.isEnabled() || !transcoder.isEnabled()) {
-    return res.status(503).json({ error: 'Transcoding is not enabled' });
+  if (!localLibrary.isEnabled()) {
+    return res.status(503).json({ error: 'Local Music Library is not enabled' });
   }
   const raw = req.params[0] || '';
   if (!raw.endsWith('.flac')) return res.status(404).json({ error: 'Not found' });
   const rel = raw.slice(0, -'.flac'.length);
-  const job = transcodeJobForRel(rel);
+  const native = nativeFileForRel(rel);
+  if (native) {
+    const abs = localLibrary.resolveSafe(native);
+    if (!abs || !localLibrary.isAudioFile(abs)) return res.status(404).json({ error: 'Not found' });
+    return sendLibraryFile(res, abs, native);
+  }
+  if (!transcoder.isEnabled()) {
+    return res.status(503).json({ error: 'Transcoding is not enabled' });
+  }
+  const job = transcodeJobForRel(rel) || transcodeJobForRel(flacTwinOf(rel));
   if (!job) return res.status(404).json({ error: 'Not found' });
   let file;
   try {
-    file = await transcoder.getConverted(job.abs, job.target, rel, true);
+    file = await transcoder.getConverted(job.abs, job.target, job.rel, true);
   } catch (err) {
     debugLog.warn('transcode', `Could not convert "${rel}" for a speaker: ${err.message}`);
     return res.status(500).json({ error: 'Conversion failed' });
@@ -1023,8 +1054,10 @@ async function main() {
       const finished = lastScanState !== 'idle' && progress.state === 'idle';
       lastScanState = progress.state;
       if (finished && plexPlaylists.isEnabled()) {
-        const last = progress.lastScan || {};
-        if ((last.tracksAdded || 0) + (last.tracksRemoved || 0) > 0) plexPlaylists.markLibraryChanged();
+        // After a failed scan lastScan is still the one before it. Files it
+        // had already added stay, so the library counts as changed.
+        const last = progress.failed ? { reason: progress.reason } : (progress.lastScan || {});
+        if (progress.failed || (last.tracksAdded || 0) + (last.tracksRemoved || 0) > 0) plexPlaylists.markLibraryChanged();
         if (last.reason !== 'scheduled') {
           plexPlaylists.sync(last.reason ? `after ${last.reason} scan` : 'after scan').catch(() => {});
         }

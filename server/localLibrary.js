@@ -118,24 +118,47 @@ function findFolderArt(relDir) {
   const abs = resolveSafe(key);
   if (abs) {
     try {
-      const entries = fs.readdirSync(abs);
-      for (const base of ART_BASENAMES) {
-        const hit = entries.find((e) => {
-          const lower = e.toLowerCase();
-          return isImageFile(lower) && lower.replace(/\.[^.]+$/, '') === base;
-        });
-        if (hit) { found = key ? `${key}/${hit}` : hit; break; }
-      }
+      found = pickFolderArt(key, fs.readdirSync(abs));
     } catch (err) { /* unreadable dir -> just no art */ }
   }
-  // Multi-disc albums keep their songs in "CD 01" / "Disc 2" folders,
-  // often with only a discart.jpg there -- the cover is in the album
-  // folder above.
-  if (!found && key.includes('/') && /^(cd|dis[ck])\s*\d+/i.test(path.posix.basename(key))) {
-    found = findFolderArt(path.posix.dirname(key));
-  }
+  if (!found && isDiscFolder(key)) found = findFolderArt(path.posix.dirname(key));
   folderArtCache.set(key, found);
   return found;
+}
+
+// Same answer (and same cache), without holding up the server while the
+// folder is read. For the scanner, which asks about every folder.
+async function findFolderArtAsync(relDir) {
+  const key = relDir || '';
+  if (folderArtCache.has(key)) return folderArtCache.get(key);
+  let found = null;
+  const abs = resolveSafe(key);
+  if (abs) {
+    try {
+      found = pickFolderArt(key, await fs.promises.readdir(abs));
+    } catch (err) { /* unreadable dir -> just no art */ }
+  }
+  if (!found && isDiscFolder(key)) found = await findFolderArtAsync(path.posix.dirname(key));
+  folderArtCache.set(key, found);
+  return found;
+}
+
+function pickFolderArt(key, entries) {
+  for (const base of ART_BASENAMES) {
+    const hit = entries.find((e) => {
+      const lower = e.toLowerCase();
+      return isImageFile(lower) && lower.replace(/\.[^.]+$/, '') === base;
+    });
+    if (hit) return key ? `${key}/${hit}` : hit;
+  }
+  return null;
+}
+
+// Multi-disc albums keep their songs in "CD 01" / "Disc 2" folders,
+// often with only a discart.jpg there -- the cover is in the album
+// folder above.
+function isDiscFolder(key) {
+  return key.includes('/') && /^(cd|dis[ck])\s*\d+/i.test(path.posix.basename(key));
 }
 
 // The feature is entirely optional -- no Music Path mapped means /music
@@ -416,6 +439,7 @@ module.exports = {
   isImageFile,
   imageContentTypeFor,
   findFolderArt,
+  findFolderArtAsync,
   clearFolderArtCache,
   buildArtUri,
   buildEmbeddedArtUri,

@@ -161,6 +161,33 @@ function flattenContainerId(containerId) {
   return containerId;
 }
 
+// "Shuffle this artist / genre": up to `limit` of its songs, drawn at
+// random from all of them in one query.
+function wholeSelection(containerId) {
+  const parsed = parseId(flattenContainerId(containerId));
+  if (!parsed || !parsed.args) return null;
+  if (parsed.cat === 'ARTISTTRACKS') return { where: "COALESCE(album_artist, '') = ?", params: [parsed.args[0]] };
+  if (parsed.cat === 'GENRETRACKS') return { where: splitMatch('genre'), params: splitMatchParams(parsed.args[0]) };
+  return null;
+}
+function canShuffleWhole(containerId) {
+  return available() && String(containerId || '').startsWith('L:') && !!wholeSelection(containerId);
+}
+async function shuffledTracks(containerId, limit) {
+  const sel = wholeSelection(containerId);
+  if (!sel) return [];
+  const rows = prep(
+    `SELECT path, title, artist, album, duration_s, mime, art, transcode FROM tracks WHERE ${sel.where} ORDER BY RANDOM() LIMIT ?`
+  ).all(...sel.params, limit);
+  // Thousands of items take a moment to build: let the server breathe.
+  const items = [];
+  for (let i = 0; i < rows.length; i += 200) {
+    items.push(...rows.slice(i, i + 200).map(trackItem));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return items;
+}
+
 // LIKE pattern with user input made literal.
 function likePattern(term) {
   return `%${String(term).replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
@@ -221,31 +248,6 @@ function albumItem(artist, album, art) {
 
 function letterBucketItems(prefix, letters) {
   return letters.map((l) => ({ id: `${prefix}${SEP}${l.letter}`, title: l.letter, browsable: true }));
-}
-
-// Letter distribution for a column, folded so anything outside A-Z
-// (digits, punctuation, diacritics) lands in the '#' bucket -- matched
-// by the same NOT BETWEEN condition the per-letter queries use.
-function letterDistribution(column) {
-  const st = prep(`
-    SELECT upper(substr(trim(COALESCE(${column}, '')), 1, 1)) AS letter,
-           COUNT(DISTINCT COALESCE(${column}, '')) AS c
-    FROM tracks GROUP BY letter
-  `);
-  const buckets = new Map();
-  for (const row of st.all()) {
-    const key = /^[A-Z]$/.test(row.letter || '') ? row.letter : '#';
-    buckets.set(key, (buckets.get(key) || 0) + row.c);
-  }
-  const order = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')];
-  return order.filter((l) => buckets.has(l)).map((l) => ({ letter: l, count: buckets.get(l) }));
-}
-
-function letterCondition(column, letter) {
-  if (letter === '#') {
-    return `upper(substr(trim(COALESCE(${column}, '')), 1, 1)) NOT BETWEEN 'A' AND 'Z'`;
-  }
-  return `upper(substr(trim(COALESCE(${column}, '')), 1, 1)) = '${letter}'`;
 }
 
 function page(items, total, start) {
@@ -349,11 +351,13 @@ function listGenres(where, params, start, limit) {
   );
 }
 
+// NOT INDEXED: every row has to be read for its genre anyway, and going
+// through idx_tracks_browse to do that takes twice as long.
 function genreAlbums(genre, start, limit) {
   return pagedQuery(
-    `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tracks WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, ''))`,
+    `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tracks NOT INDEXED WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, ''))`,
     `SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art
-     FROM tracks WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')
+     FROM tracks NOT INDEXED WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')
      ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE LIMIT ? OFFSET ?`,
     splitMatchParams(genre), start, limit,
     (r) => albumItem(r.artist, r.album || 'Unknown Album', r.art)
@@ -563,10 +567,13 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
           );
         }
         if (args) {
-          const cond = args[0] === '#'
-            ? `${TITLE_BUCKET_EXPR} NOT BETWEEN 'A' AND 'Z'`
-            : `${TITLE_BUCKET_EXPR} = '${args[0]}'`;
-          return listTracks(`WHERE ${cond}`, [], 'title COLLATE NOCASE', safeStart, safeLimit);
+          // The letter comes from the request: one of ours or nothing, and
+          // never pasted into the SQL.
+          if (!/^[A-Z#]$/.test(args[0])) return page([], 0, safeStart);
+          if (args[0] !== '#') {
+            return listTracks(`WHERE ${TITLE_BUCKET_EXPR} = ?`, [args[0]], 'title COLLATE NOCASE', safeStart, safeLimit);
+          }
+          return listTracks(`WHERE ${TITLE_BUCKET_EXPR} NOT BETWEEN 'A' AND 'Z'`, [], 'title COLLATE NOCASE', safeStart, safeLimit);
         }
         // Songs is always bucketed -- a flat 160k-row list helps nobody.
         // Article-stripped in SQL so "The ..." titles land on their
@@ -687,6 +694,8 @@ module.exports = {
   trackItem,
   artUrl,
   flattenContainerId,
+  canShuffleWhole,
+  shuffledTracks,
   getCategories,
   available,
   SEP

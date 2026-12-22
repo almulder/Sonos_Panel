@@ -2487,6 +2487,13 @@ const SonosView = (() => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ playlistId: state.containerId, playlistTitle: state.title, uri: first.uri, index: 0, shuffle: withShuffle })
         });
+      } else if (withShuffle && String(state.containerId).startsWith('L:')) {
+        // An artist or genre: the server picks its songs at random.
+        await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/play-playlist-track`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playlistId: state.containerId, playlistTitle: state.title, shuffle: true })
+        });
       } else {
         await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/queue/add`, {
           method: 'POST',
@@ -2497,7 +2504,7 @@ const SonosView = (() => {
           await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/shuffle`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ on: true })
+            body: JSON.stringify({ enabled: true })
           });
         }
       }
@@ -2778,7 +2785,7 @@ const SonosView = (() => {
           // playing it standalone with no next/previous context
           // (confirmed via real testing: that left Sonos with nothing
           // to skip to at all).
-          if (!(await postPlay('play-playlist-track', { playlistId: playlistContainerId, playlistTitle, uri: item.uri }, item.title))) return;
+          if (!(await postPlay('play-playlist-track', { playlistId: playlistContainerId, playlistTitle, uri: item.uri, index }, item.title))) return;
           await openSourceGroups();
           setTimeout(() => refreshNowPlaying().catch(() => {}), 800);
         } else if (item.uri) {
