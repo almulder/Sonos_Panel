@@ -20,7 +20,8 @@
 // CACHE: DATA_DIR/transcode/<sha1>.flac, keyed on path + mtime + size +
 // target, so an edited file converts again and the old copy ages out.
 // Capped at TRANSCODE_CACHE_GB (default 5); least recently played files
-// are removed first.
+// are removed first. Emptied at every start (v0.24.8), so copies nobody
+// needs any more don't sit in appdata for good.
 //
 // SETTINGS (env):
 //   TRANSCODE           'off' disables. Default: on whenever ffmpeg is found.
@@ -202,9 +203,10 @@ async function getConverted(absIn, target, label, high) {
 // Oldest-used first until the cache is under 90% of the cap. Runs after
 // conversions, debounced; never removes a file that's being written.
 let evictTimer = null;
-function evictSoon() {
+function evictSoon(delayMs = 2000) {
   if (evictTimer) return;
-  evictTimer = setTimeout(() => { evictTimer = null; evict(); }, 2000);
+  evictTimer = setTimeout(() => { evictTimer = null; evict(); }, delayMs);
+  evictTimer.unref();
 }
 
 function cacheEntries() {
@@ -241,16 +243,33 @@ function evict() {
       removed += 1;
     } catch (err) { /* in use on some platforms -- skip */ }
   }
+  // Still over because of files too recent to touch: look again later, or a
+  // burst of conversions would leave the cache over its cap for good.
+  if (total > CACHE_CAP_BYTES) evictSoon(60 * 1000);
   if (removed) debugLog.info('transcode', `Cache over ${gb(CACHE_CAP_BYTES)} GB: removed ${removed} least recently played file(s)`);
 }
 
-// Leftover .part files from a crash or restart mid-conversion.
-function cleanPartials() {
+// Start empty: every converted copy, and any .part left by a restart
+// mid-conversion. Only files this module names itself. A song still needed
+// is simply converted again.
+function clearCache() {
   let names = [];
   try { names = fs.readdirSync(CACHE_DIR); } catch (err) { return; }
+  let removed = 0;
+  let bytes = 0;
   for (const name of names) {
-    if (name.endsWith('.part')) fs.rmSync(path.join(CACHE_DIR, name), { force: true });
+    if (!/^[0-9a-f]{40}\.flac(\.part)?$/.test(name)) continue;
+    const file = path.join(CACHE_DIR, name);
+    try {
+      const { size } = fs.statSync(file);
+      fs.rmSync(file, { force: true });
+      removed += 1;
+      bytes += size;
+    } catch (err) {
+      debugLog.warn('transcode', `Could not remove ${name} from the cache: ${err.message}`);
+    }
   }
+  if (removed) debugLog.info('transcode', `Cleared ${removed} converted file(s) from the last run (${gb(bytes)} GB)`);
 }
 
 // ---------------------------------------------------------------------
@@ -275,6 +294,7 @@ function prewarm(uri) {
 }
 
 function init() {
+  clearCache(); // also when conversion is off now but was on before
   if (DISABLED) {
     debugLog.info('transcode', 'Transcoding disabled (TRANSCODE=off) -- files Sonos cannot play stay on the incompatible list');
     return false;
@@ -285,8 +305,6 @@ function init() {
     return false;
   }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
-  cleanPartials();
-  evict();
   debugLog.info('transcode', `Transcoding enabled (ffmpeg ${v}): files Sonos can't play are converted to FLAC up to ${MAX_BITS}-bit/48 kHz, cache ${gb(CACHE_CAP_BYTES)} GB at ${CACHE_DIR}`);
   return true;
 }

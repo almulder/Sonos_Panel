@@ -228,6 +228,15 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.8 - Dec 22, 2026
+
+- **Converted copies are cleared at every start**: the copies made of
+  files Sonos can't play no longer stay in the appdata folder for good.
+  Songs that still need one are converted again when played
+- **The size limit now always holds** (`TRANSCODE_CACHE_GB`, 5 GB unless
+  you change it). Converting many songs at once could leave the folder
+  over the limit
+
 ### Updated: v0.24.7 - Dec 22, 2026
 
 - **Converted songs no longer skipped**: queues and playlists filled
@@ -747,7 +756,7 @@ name in the first column is the environment variable in both cases.
 | `PORT` | `3000` | Port the panel listens on (the Unraid template uses `80`) |
 | `PUBLIC_BASE_URL` | auto | URL the speakers use to stream from the panel. Auto-detected; only set it if local files won't play |
 | `TRANSCODE` | on | Convert files Sonos can't play (hi-res, Opus, DSD...) when played. `off` skips them instead, as before v0.21.0. Needs ffmpeg -- see [Converting files Sonos can't play](#converting-files-sonos-cant-play) |
-| `TRANSCODE_CACHE_GB` | `5` | Disk space for converted files, in the appdata folder. The least recently played are removed first |
+| `TRANSCODE_CACHE_GB` | `5` | Disk space for converted files, in the appdata folder. The least recently played are removed first, and all of them at every start |
 | `PLEX_URL` | (blank) | Your Plex server, e.g. `http://10.1.10.25:32400`. With `PLEX_TOKEN`, shows your Plex playlists in the Local Library -- see [Plex playlists](#plex-playlists) |
 | `PLEX_TOKEN` | (blank) | Your Plex token (X-Plex-Token) |
 | `PLEX_PATH_PREFIX` | auto | The folder Plex sees as the root of your Music Path, e.g. `/data/music` -- several separated by `;` if your Plex library spans folders. Only set it if no Plex tracks are matched |
@@ -970,7 +979,8 @@ played or queued, the panel converts it to FLAC:
   for 96/192 kHz -- the clean 2:1 or 4:1 step
 - **Your files are never changed** -- the converted copy goes in the
   appdata folder (`transcode/`), capped at `TRANSCODE_CACHE_GB`
-  (default 5 GB); the least recently played copies are removed first
+  (default 5 GB); the least recently played copies are removed first,
+  and the folder is emptied every time the panel starts
 
 A typical song converts in a few seconds. Tracks are converted as soon
 as they're queued, so by the time the speaker reaches them they're
