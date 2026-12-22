@@ -2005,10 +2005,8 @@ const SonosView = (() => {
             updateBackButtonVisibility();
             sourcePanelTitle.textContent = item.title;
             sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading…</li>';
-            const d = await api(
-              `/api/sonos/room/${encodeURIComponent(focusedRoom)}/browse-container?id=${encodeURIComponent(item.id)}`
-            );
-            renderLeafItems(d.items || [], 'Nothing here.', item.id, item.title);
+            const items = await fetchAllContainerItems(item.id);
+            renderLeafItems(items, 'Nothing here.', item.id, item.title);
           }
         }));
       });
@@ -2423,6 +2421,22 @@ const SonosView = (() => {
     await loadLibraryPage(state);
   }
 
+  // Every song in a container, not just the first page -- the server
+  // pages Sonos browses 200 at a time, and a Sonos Playlist on the
+  // speakers can be much longer than that.
+  async function fetchAllContainerItems(containerId) {
+    let items = [];
+    for (;;) {
+      const data = await api(
+        `/api/sonos/room/${encodeURIComponent(focusedRoom)}/browse-container?id=${encodeURIComponent(containerId)}&start=${items.length}`
+      );
+      const page = data.items || [];
+      items = items.concat(page);
+      const total = typeof data.total === 'number' ? data.total : items.length;
+      if (page.length === 0 || items.length >= total) return items;
+    }
+  }
+
   async function loadLibraryPage(state) {
     const data = await api(
       `/api/sonos/room/${encodeURIComponent(focusedRoom)}/browse-container?id=${encodeURIComponent(state.containerId)}&start=${state.nextStart}`
@@ -2788,10 +2802,8 @@ const SonosView = (() => {
           window.PasscodeLock.require(async () => {
           removeBtn.textContent = '\u2026';
           await api(`/api/sonos/playlists/${encodeURIComponent(playlistContainerId)}/track/${index}`, { method: 'DELETE' });
-          const data = await api(
-            `/api/sonos/room/${encodeURIComponent(focusedRoom)}/browse-container?id=${encodeURIComponent(playlistContainerId)}`
-          );
-          renderLeafItems(data.items || [], 'This playlist is empty.', playlistContainerId, playlistTitle);
+          const items = await fetchAllContainerItems(playlistContainerId);
+          renderLeafItems(items, 'This playlist is empty.', playlistContainerId, playlistTitle);
           });
         });
         li.appendChild(removeBtn);

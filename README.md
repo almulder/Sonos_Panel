@@ -228,6 +228,12 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.6 - Dec 21, 2026
+
+- **Long Sonos Playlists show every song**: opening a Sonos Playlist
+  (on the speakers) now lists all of it. Before, only the first 200
+  songs appeared
+
 ### Updated: v0.24.5 - Dec 19, 2026
 
 - **Shuffle on a playlist or album really shuffles**: the Shuffle
