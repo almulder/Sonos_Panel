@@ -1388,10 +1388,14 @@ function hasActiveUngroupIntent(roomName) {
 
 function sanitizeRoomsForClient(rooms) {
   const live = rooms.filter((r) => r.reachable !== false);
-  const liveNames = new Set(live.map((r) => r.name));
+  const byName = new Map(live.map((r) => [r.name, r]));
   return live.map((r) => {
     if (hasActiveUngroupIntent(r.name)) return { ...r, coordinator: r.name };
-    return liveNames.has(r.coordinator) ? r : { ...r, coordinator: r.name };
+    const lead = byName.get(r.coordinator);
+    if (!lead) return { ...r, coordinator: r.name };
+    // A grouped speaker keeps reporting "playing" while its group is paused;
+    // only the one leading the group knows.
+    return lead === r || lead.playing === r.playing ? r : { ...r, playing: lead.playing };
   });
 }
 

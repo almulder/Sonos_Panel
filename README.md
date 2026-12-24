@@ -228,6 +228,11 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.10 - Dec 23, 2026
+
+- Rooms in a paused group no longer show the "playing" dot
+- Room names stay readable in a narrow window
+
 ### Updated: v0.24.9 - Dec 23, 2026
 
 A large clean-up after a full review of the code.

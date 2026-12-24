@@ -537,7 +537,7 @@ button {
 
 .roomrow__main {
   flex: 0 1 var(--name-col-width, 200px); /* gives way on a narrow screen */
-  min-width: 0;
+  min-width: 84px; /* but the name stays readable; the slider gives way too */
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -601,7 +601,8 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .roomrow {
@@ -620,9 +621,9 @@ button {
 }
 
 .roomrow__volslider {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   width: 110px;
-  min-width: 0;
+  min-width: 56px;
   margin: 0;
   touch-action: pan-y; /* sideways sets the volume, up and down scrolls the list */
   -webkit-appearance: none;
