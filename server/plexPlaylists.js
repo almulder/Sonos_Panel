@@ -38,6 +38,7 @@
 // library-relative paths (the tracks table's primary key), so browsing
 // a Plex playlist is a plain join -- see localBrowse.js PLEXPLAYLIST.
 
+const crypto = require('crypto');
 const axios = require('axios');
 const debugLog = require('./debugLog');
 
@@ -122,6 +123,11 @@ function init(database) {
       PRIMARY KEY (playlist_id, position)
     );
   `);
+  // What a playlist's saved songs add up to, so a restart doesn't write
+  // hundreds of thousands of the same rows again.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('plex_playlists') WHERE name = 'songs_hash'").get()) {
+    db.exec('ALTER TABLE plex_playlists ADD COLUMN songs_hash TEXT');
+  }
   // Tag lookups compare title exactly so they ride idx_tracks_title
   // (a NOCASE compare can't use it, and would scan the whole index once
   // per unmatched track). Plex reads the same tags, so case agrees.
@@ -147,6 +153,8 @@ function init(database) {
       VALUES (@id, @title, @smart, @position, @plex_count, @matched_count)
       ON CONFLICT(id) DO UPDATE SET title = excluded.title, smart = excluded.smart, position = excluded.position,
         plex_count = excluded.plex_count, matched_count = excluded.matched_count`),
+    setHash: db.prepare('UPDATE plex_playlists SET songs_hash = ? WHERE id = ?'),
+    savedHash: db.prepare('SELECT songs_hash AS h FROM plex_playlists WHERE id = ?').pluck(),
     insertTrack: db.prepare('INSERT INTO plex_playlist_tracks (playlist_id, position, path) VALUES (?, ?, ?)')
   };
   const existing = db.prepare('SELECT COUNT(*) AS c FROM plex_playlists').get().c;
@@ -157,7 +165,19 @@ function init(database) {
 // ---------------------------------------------------------------------
 // Plex HTTP API
 // ---------------------------------------------------------------------
+// One failed page out of a few hundred used to throw a whole sync away.
 async function plexGet(pathAndQuery, extraHeaders) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await plexGetOnce(pathAndQuery, extraHeaders);
+    } catch (err) {
+      if (attempt >= 3 || err.final) throw err;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+    }
+  }
+}
+
+async function plexGetOnce(pathAndQuery, extraHeaders) {
   try {
     const res = await axios.get(`${PLEX_URL}${pathAndQuery}`, {
       timeout: REQUEST_TIMEOUT_MS,
@@ -174,8 +194,11 @@ async function plexGet(pathAndQuery, extraHeaders) {
     // Plain message only: axios errors carry the request config, which
     // includes the token header.
     const status = err.response ? err.response.status : null;
-    if (status === 401) throw new Error('Plex rejected the token (401) -- check PLEX_TOKEN');
-    throw new Error(status ? `Plex answered HTTP ${status} for ${pathAndQuery.split('?')[0]}` : `Could not reach Plex at ${PLEX_URL}: ${err.message}`);
+    const problem = new Error(status === 401
+      ? 'Plex rejected the token (401) -- check PLEX_TOKEN'
+      : (status ? `Plex answered HTTP ${status} for ${pathAndQuery.split('?')[0]}` : `Could not reach Plex at ${PLEX_URL}: ${err.message}`));
+    problem.final = status >= 400 && status < 500 && status !== 429; // asking again gives the same answer
+    throw problem;
   }
 }
 
@@ -332,12 +355,18 @@ const YIELD_EVERY = 500;
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 // Per playlist, what the last sync saw and matched: { updatedAt,
-// leafCount, title, smart, plexCount, paths }. A regular playlist whose
+// leafCount, plexCount, matched, pathMatches }. A regular playlist whose
 // updatedAt and leafCount are unchanged is reused as-is, unless the
 // library was rescanned since (a scan can add or move files, so 'after
 // scan' syncs match everything again). Kept in memory only, so the
 // first sync after a restart is a full one.
 const lastSeen = new Map();
+
+function songsHash(paths) {
+  const hash = crypto.createHash('sha1');
+  paths.forEach((p) => hash.update(p).update('\n'));
+  return hash.digest('hex');
+}
 
 async function writePlaylistTracks(id, paths) {
   const top = stmts.maxPosition.get(id).m;
@@ -368,9 +397,9 @@ async function runSync(reason) {
     if (!fullRematch && prev && !list.smart && list.updatedAt && prev.updatedAt === list.updatedAt && prev.leafCount === list.leafCount) {
       reused += 1;
       plexTracks += prev.plexCount;
-      matched += prev.paths.length;
+      matched += prev.matched;
       pathMatches += prev.pathMatches;
-      results.push({ ...list, plexCount: prev.plexCount, paths: prev.paths, pathMatches: prev.pathMatches, unchanged: true });
+      results.push({ ...list, plexCount: prev.plexCount, matched: prev.matched, pathMatches: prev.pathMatches, paths: null });
       continue;
     }
     const tracks = await fetchPlaylistTracks(list.id);
@@ -391,37 +420,39 @@ async function runSync(reason) {
     plexTracks += tracks.length;
     matched += paths.length;
     pathMatches += viaPathCount;
-    const prevPaths = prev ? prev.paths : null;
-    const same = prevPaths && prevPaths.length === paths.length && prevPaths.every((p, i) => p === paths[i]);
-    results.push({ ...list, plexCount: tracks.length, paths, pathMatches: viaPathCount, unchanged: !!same });
+    const hash = songsHash(paths);
+    const same = stmts.savedHash.get(list.id) === hash;
+    results.push({ ...list, plexCount: tracks.length, matched: paths.length, pathMatches: viaPathCount, hash, paths: same ? null : paths });
     await yieldToEventLoop();
   }
 
   // Save: playlist rows in one quick transaction; track lists only for
   // playlists whose matched paths changed, in chunks with the event loop
-  // free in between. The first sync after a restart has nothing in
-  // lastSeen, so it writes everything once.
+  // free in between.
   const keep = new Set(results.map((r) => r.id));
+  let dropped = 0;
   db.transaction(() => {
     for (const row of stmts.listPlaylistIds.all()) {
-      if (!keep.has(row.id)) { stmts.clearPlaylistTracks.run(row.id); stmts.deletePlaylist.run(row.id); }
+      if (!keep.has(row.id)) { dropped += 1; stmts.clearPlaylistTracks.run(row.id); stmts.deletePlaylist.run(row.id); }
     }
     results.forEach((r, position) => {
       stmts.upsertPlaylist.run({
         id: r.id, title: r.title, smart: r.smart ? 1 : 0, position,
-        plex_count: r.plexCount, matched_count: r.paths.length
+        plex_count: r.plexCount, matched_count: r.matched
       });
     });
   })();
   let written = 0;
   for (const r of results) {
-    if (r.unchanged && lastSeen.has(r.id)) continue;
+    if (!r.paths) continue;
+    stmts.setHash.run(null, r.id); // until it is all there
     await writePlaylistTracks(r.id, r.paths);
+    stmts.setHash.run(r.hash, r.id);
     written += 1;
   }
   lastSeen.clear();
   for (const r of results) {
-    lastSeen.set(r.id, { updatedAt: r.updatedAt, leafCount: r.leafCount, plexCount: r.plexCount, paths: r.paths, pathMatches: r.pathMatches });
+    lastSeen.set(r.id, { updatedAt: r.updatedAt, leafCount: r.leafCount, plexCount: r.plexCount, matched: r.matched, pathMatches: r.pathMatches });
   }
 
   const unmatched = plexTracks - matched;
@@ -442,7 +473,7 @@ async function runSync(reason) {
       debugLog.warn('plex', 'No Plex tracks matched at all -- Plex must read the same music files that are mounted as the Music Path. If it does, set PLEX_PATH_PREFIX to the folder Plex sees as the Music Path root.');
     }
   }
-  return { ok: true, ...state.lastSync };
+  return { ok: true, changed: written > 0 || dropped > 0, ...state.lastSync };
 }
 
 function getStatus() {

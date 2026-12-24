@@ -5,8 +5,12 @@ yarn-error.log
 
 # Runtime data written by the app (lives in the appdata volume in
 # production, but appears here when running locally with DATA_DIR=./data)
-data/library.db
-data/library.db-*
+data/library.db*
+data/playlists.db*
+data/transcode/
+data/thumbs/
+data/speakers-*.json
+data/*.bad
 data/artcache/
 data/artcache-remote/
 data/incompatible-files.txt
@@ -20,6 +24,7 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+.claude/
 
 # Local env overrides
 .env

@@ -49,6 +49,7 @@ button {
 
 .app {
   height: 100vh;
+  height: 100dvh; /* what's left below a browser's address bar */
   display: flex;
   flex-direction: column;
   position: relative;
@@ -368,6 +369,8 @@ button {
   padding-bottom: 6px;
 }
 
+.roomrow--group .roomrow__main { flex: 1 1 auto; }
+
 .roomrow--group .roomrow__editbtn {
   flex-shrink: 0;
   width: 32px;
@@ -533,8 +536,7 @@ button {
 
 
 .roomrow__main {
-  flex: 0 0 var(--name-col-width, 200px);
-  width: var(--name-col-width, 200px);
+  flex: 0 1 var(--name-col-width, 200px); /* gives way on a narrow screen */
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -599,8 +601,7 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
-  width: 100px;
+  flex: 0 0 auto;
 }
 
 .roomrow {
@@ -619,7 +620,11 @@ button {
 }
 
 .roomrow__volslider {
-  flex: 1;
+  flex: 0 0 auto;
+  width: 110px;
+  min-width: 0;
+  margin: 0;
+  touch-action: pan-y; /* sideways sets the volume, up and down scrolls the list */
   -webkit-appearance: none;
   appearance: none;
   height: 6px;
@@ -696,6 +701,12 @@ button {
   border-radius: 7px;
   border: 1px solid var(--divider);
   touch-action: none;
+}
+/* The part that can be touched is much wider than the line that's drawn. */
+.volrail__track::before {
+  content: '';
+  position: absolute;
+  inset: -8px -34px;
 }
 
 .volrail__fill {
@@ -786,13 +797,11 @@ button {
    volume rail (outside .content entirely) stays visible and functional
    the whole time.
 --------------------------------------------------------------------- */
-.app.is-fullscreen .deck,
 .app.is-fullscreen .lowerpanels,
 .app.is-fullscreen .roomlist,
 .app.is-fullscreen .sourcepanel,
 .app.is-fullscreen .tabbar,
-.app.is-fullscreen .nowplaying__fullscreen-btn,
-.app.is-fullscreen .nowplaying__fullscreen-btn--bt {
+.app.is-fullscreen .nowplaying__fullscreen-btn {
   display: none;
 }
 
@@ -824,8 +833,9 @@ button {
 }
 
 .sonostop--stage .nowplaying__art {
-  width: min(46vh, 420px);
-  height: min(46vh, 420px);
+  --stage-art: min(46vh, 420px, max(120px, 100vh - 430px));
+  width: var(--stage-art);
+  height: var(--stage-art);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 /* The glow, Pandora-style: a larger, blurred copy of the cover itself sits
@@ -893,6 +903,9 @@ button {
 .sonostop--stage .nowplaying__title {
   font-size: 34px;
   white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .sonostop--stage .nowplaying__artist {
@@ -950,21 +963,6 @@ button {
   width: 0%;
   background: var(--accent);
   border-radius: 3px;
-}
-
-.progress__mode-btn {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  border: 1px solid var(--divider);
-  background: var(--panel-raised);
-  color: var(--text-dim);
-  font-size: 14px;
-}
-.progress__mode-btn.is-active {
-  color: var(--amber);
-  border-color: var(--amber-dim);
 }
 
 .progress__shuffle,
@@ -1230,6 +1228,7 @@ button {
   color: var(--amber);
 }
 .roomsettings-sheet__row input[type="range"] {
+  accent-color: var(--amber);
   width: 100%;
 }
 
@@ -1330,13 +1329,6 @@ button {
   color: var(--amber);
   border-color: var(--amber-dim);
   font-size: 18px;
-}
-.sourcepanel__deleterow {
-  justify-content: center;
-  color: #e0685c;
-  font-family: var(--font-label);
-  font-size: 13px;
-  text-align: center;
 }
 .playlistpicker__new {
   color: var(--amber);
@@ -1505,7 +1497,7 @@ button {
 .screensaver {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 2000; /* over everything, dialogs and the update bar included */
   background: #000;
   opacity: 0;
   pointer-events: none;
@@ -1657,7 +1649,10 @@ button {
 /* Visible focus for anything reached via keyboard (e.g. debugging on
    Windows with a real keyboard attached) -- not relevant on the touch
    panel itself but costs nothing to keep. */
-button:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
 
 /* ---------------- Queue panel (v0.7.0) ---------------- */
 .queueactions {
@@ -2073,7 +2068,8 @@ button:focus-visible,
 /* Queue drag reorder */
 .queuepanel__grip {
   flex: 0 0 auto;
-  padding: 0 2px;
+  padding: 14px 12px;
+  margin: -8px -4px -8px -12px;
   color: var(--text-dim);
   cursor: grab;
   user-select: none;
@@ -2083,6 +2079,43 @@ button:focus-visible,
 }
 .queuepanel__item.is-dragging { opacity: 0.45; }
 .queuepanel__item.is-drop-target { box-shadow: inset 0 2px 0 var(--amber); }
+.queuepanel__item.is-drop-below { box-shadow: inset 0 -2px 0 var(--amber); }
+
+/* Small buttons, finger-sized to the touch. Remove stands a little apart: it
+   sits next to Move down and there's no undo. */
+.roomrow__eqbtn,
+.roomrow__groupbtn,
+.roomrow__editbtn,
+.queuepanel__rowbtn,
+.sourcepanel__queuebtn,
+.sourcepanel__addbtn,
+.sourcepanel__removebtn {
+  position: relative;
+}
+.roomrow__eqbtn::after,
+.roomrow__groupbtn::after,
+.roomrow__editbtn::after,
+.queuepanel__rowbtn::after,
+.sourcepanel__queuebtn::after,
+.sourcepanel__addbtn::after,
+.sourcepanel__removebtn::after {
+  content: '';
+  position: absolute;
+  inset: -10px -3px;
+}
+.queuepanel__rowbtn--remove { margin-left: 10px; }
+
+/* A tapped song or playlist while the speaker is getting to it. */
+.sourcepanel__item.is-starting,
+.sourcepanel__actions.is-starting { animation: starting 1s ease-in-out infinite alternate; }
+@keyframes starting { to { background-color: rgba(255, 255, 255, 0.12); } }
+.sourcepanel__loading--retry { cursor: pointer; text-decoration: underline; }
+.sourcepanel__message { color: var(--amber); }
+.confirm-input { margin: 0 0 16px; }
+.confirm-btn--ok { background: var(--amber); color: #14181a; }
+.confirm-btn:disabled,
+.groupdialog__btn:disabled,
+.groupdialog__partybtn:disabled { opacity: 0.4; }
 
 
 /* ---------------- Container Play/Shuffle + playlist rename (v0.11.0) ---------------- */
@@ -2338,7 +2371,7 @@ button:focus-visible,
   align-items: center;
 }
 .sourcepanel__tab {
-  padding: 5px 0;
+  padding: 11px 0;
   font-size: 11px;
 }
 
@@ -2610,6 +2643,7 @@ html.phone .volrail__track {
   width: auto;
   height: 12px;
 }
+html.phone .volrail__track::before { inset: -20px -8px; }
 html.phone .volrail__fill {
   top: 0;
   bottom: auto;
@@ -2661,12 +2695,13 @@ html.phone .groupdialog__left {
   padding-bottom: 10px;
 }
 html.phone .groupdialog__sheet { max-height: 92dvh; }
+/* The whole middle scrolls: with only the list scrolling, its last rooms
+   ended up under the buttons on a short phone. */
+html.phone .groupdialog__body { overflow-y: auto; }
+html.phone .groupdialog__rooms { max-height: none; overflow: visible; }
 
-/* --- Room rows: a range input's built-in ~130px width overflowed the
-   100px volume box on a narrow screen; let it shrink to fit instead. --- */
 html.phone .roomrow { padding: 10px 10px; }
-html.phone .roomrow__volwrap { width: 112px; }
-html.phone .roomrow__volslider { width: 0; min-width: 0; }
+html.phone .roomrow__volslider { width: 84px; }
 html.phone .roomrow__volvalue { min-width: 2ch; text-align: right; font-size: 12px; }
 
 /* --- Install banner (phone.js): offers home-screen install --- */

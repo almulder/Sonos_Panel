@@ -30,11 +30,42 @@
 // See the note above getSourceCategories() for the full story.
 
 const { Sonos, AsyncDeviceDiscovery, Helpers, Services, Listener } = require('sonos');
+
+// Control characters aren't allowed in XML at all: one in a song's tags had
+// the speaker refuse the whole request.
+const libraryEncodeXml = Helpers.EncodeXml;
+// eslint-disable-next-line no-control-regex
+Helpers.EncodeXml = (value) => libraryEncodeXml(typeof value === 'string' ? value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '') : value);
 const axios = require('axios');
+// The sonos library makes its requests through this same axios instance and
+// sets no timeout, so a command to a speaker that had dropped off Wi-Fi hung
+// for minutes and then landed when it came back (several skips at once).
+// Requests that pass their own timeout are unaffected.
+axios.defaults.timeout = 10000;
+// Some commands are real work for a speaker: a service playlist is loaded
+// song by song, a queue of thousands has to be cleared or saved. Giving up on
+// those while the speaker carries on would leave the room silent.
+const SLOW_COMMANDS = {
+  RemoveAllTracksFromQueue: 30000,
+  RemoveTrackRangeFromQueue: 30000,
+  ReorderTracksInQueue: 30000,
+  ReorderTracksInSavedQueue: 30000,
+  AddURIToSavedQueue: 30000,
+  SaveQueue: 60000
+};
+function commandTimeout(soapAction, body) {
+  const action = String(soapAction || '').replace(/"/g, '').split('#')[1];
+  if (action === 'AddURIToQueue' && /<EnqueuedURI>x-rincon-(cp|play)[a-z]*(container|list)/i.test(String(body))) return 60000;
+  return SLOW_COMMANDS[action] || null;
+}
+axios.interceptors.request.use((config) => {
+  const ms = config.headers && commandTimeout(config.headers.SOAPAction, config.data);
+  if (ms && config.timeout === axios.defaults.timeout) config.timeout = ms;
+  return config;
+});
 const path = require('path');
 const fs = require('fs');
 const debugLog = require('./debugLog');
-const localLibrary = require('./localLibrary');
 const localBrowse = require('./localBrowse');
 const localScanner = require('./localScanner');
 const artProxy = require('./artProxy');
@@ -70,14 +101,36 @@ const savedGroupsPath = path.join(dataDir, 'saved-groups.json');
 // -- the speakers' own account endpoint gave bare serials on current
 // firmware, so naming lives here, editable from the panel.
 const accountNamesPath = path.join(dataDir, 'account-names.json');
+// Small JSON files in the data folder. Written to a temporary name and
+// renamed, so a full disk or power cut can't leave half a file; a file that
+// can't be read is kept as <name>.bad instead of being overwritten.
+function readJsonFile(file, isValid, fallback) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') debugLog.warn('sonos', `Could not read ${path.basename(file)}: ${err.message}`);
+    return fallback;
+  }
+  try {
+    const data = JSON.parse(text);
+    if (isValid(data)) return data;
+  } catch (err) { /* handled below */ }
+  debugLog.error('sonos', `${path.basename(file)} is damaged; keeping it as ${path.basename(file)}.bad and starting fresh`);
+  try { fs.renameSync(file, `${file}.bad`); } catch (err) { /* leave it */ }
+  return fallback;
+}
+function writeJsonFile(file, data) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
+}
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
 let accountNames = null;
 function loadAccountNames() {
-  if (accountNames) return accountNames;
-  try {
-    accountNames = JSON.parse(require('fs').readFileSync(accountNamesPath, 'utf8'));
-  } catch (err) {
-    accountNames = {};
-  }
+  if (!accountNames) accountNames = readJsonFile(accountNamesPath, isPlainObject, {});
   return accountNames;
 }
 function setAccountName(sn, name) {
@@ -85,7 +138,7 @@ function setAccountName(sn, name) {
   accountNames[String(sn)] = String(name || '').trim();
   if (!accountNames[String(sn)]) delete accountNames[String(sn)];
   try {
-    require('fs').writeFileSync(accountNamesPath, JSON.stringify(accountNames, null, 2));
+    writeJsonFile(accountNamesPath, accountNames);
   } catch (err) {
     debugLog.warn('sonos', `setAccountName: could not persist: ${err.message}`);
   }
@@ -98,15 +151,10 @@ function accountLabelFor(sid, sn) {
   return household[`${Number(sid) * 256 + 7}:${sn}`] || `Account ${sn}`;
 }
 function loadSavedGroups() {
-  try {
-    return JSON.parse(fs.readFileSync(savedGroupsPath, 'utf8'));
-  } catch (err) {
-    return [];
-  }
+  return readJsonFile(savedGroupsPath, Array.isArray, []);
 }
 function writeSavedGroups(groups) {
-  fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(savedGroupsPath, JSON.stringify(groups, null, 2));
+  writeJsonFile(savedGroupsPath, groups);
 }
 function getSavedGroups() {
   return loadSavedGroups();
@@ -136,6 +184,9 @@ function updateSavedGroup(id, name, roomNames) {
 }
 
 let usingMock = true;
+// True until the first look for speakers has ended. The panel answers
+// requests from the start now, and must not show the demo rooms meanwhile.
+let searching = true;
 let devicesByName = new Map();
 let displayNameByKey = new Map();
 let mockState = buildMockState();
@@ -222,9 +273,9 @@ function buildMockState() {
   };
 }
 
-async function getSoftwareGeneration(device) {
+async function getSoftwareGeneration(device, timeout = 4000) {
   try {
-    const res = await axios.get(`http://${device.host}:1400/status/zp`, { timeout: 4000 });
+    const res = await axios.get(`http://${device.host}:1400/status/zp`, { timeout });
     const match = String(res.data).match(/<SWGen>(\d+)<\/SWGen>/i);
     return match ? parseInt(match[1], 10) : null; // null = couldn't determine
   } catch (err) {
@@ -233,79 +284,136 @@ async function getSoftwareGeneration(device) {
   }
 }
 
-async function init() {
+// Where the speakers were last time. Asking those directly finds the whole
+// household in well under a second; the network search takes a fixed 8 s
+// and is only needed when none of them answers.
+function knownSpeakersFile() {
+  return path.join(dataDir, `speakers-${SONOS_SYSTEM}.json`);
+}
+let savedSpeakersJson = null;
+function rememberSpeakers() {
+  if (usingMock) return;
+  const list = [...devicesByName.values()].map((d) => ({ host: d.host, port: d.port }));
+  const json = JSON.stringify(list);
+  if (json === savedSpeakersJson) return;
+  savedSpeakersJson = json;
   try {
-    const discovery = new AsyncDeviceDiscovery();
-    const found = await discovery.discoverMultiple({ timeout: DISCOVERY_TIMEOUT_MS });
-    if (!found || found.length === 0) throw new Error('No Sonos devices found on network');
+    writeJsonFile(knownSpeakersFile(), list);
+  } catch (err) {
+    debugLog.warn('sonos', `Could not remember the speaker addresses: ${err.message}`);
+  }
+}
 
-    // One container controls ONE Sonos generation (v0.15.0, SONOS_SYSTEM
-    // variable, default s2): S1 and S2 hardware on the same LAN run as
-    // two entirely separate, non-merging households, and both answer the
-    // same SSDP search -- so devices of the OTHER generation are filtered
-    // out here via the community-documented /status/zp SWGen field
-    // BEFORE building the room list. To control both generations, run a
-    // second container with SONOS_SYSTEM flipped (separate IP + appdata).
-    // A device whose generation can't be determined (network hiccup,
-    // unexpected response format) is INCLUDED, since a silently-missing
-    // room is the worse failure; if a wrong-generation device slips
-    // through, detection failed for it specifically -- the log line
-    // below tells the story.
-    const wantedGen = SONOS_SYSTEM === 's1' ? 1 : 2;
-    const seeds = [];
-    for (const device of found) {
-      const gen = await getSoftwareGeneration(device);
-      if (gen !== null && gen !== wantedGen) {
-        debugLog.info('sonos', `Excluding S${gen} device at ${device.host} (SWGen=${gen}) -- this container is configured for S${wantedGen} (SONOS_SYSTEM=${SONOS_SYSTEM})`);
-        continue;
-      }
-      debugLog.info('sonos', `Including device at ${device.host} as S${wantedGen} seed (SWGen=${gen === null ? 'unknown, defaulting to include' : gen})`);
-      seeds.push(device);
+// One container controls ONE Sonos generation (v0.15.0, SONOS_SYSTEM
+// variable, default s2): S1 and S2 hardware on the same LAN run as
+// two entirely separate, non-merging households, and both answer the
+// same SSDP search -- so devices of the OTHER generation are filtered
+// out here via the community-documented /status/zp SWGen field
+// BEFORE building the room list. To control both generations, run a
+// second container with SONOS_SYSTEM flipped (separate IP + appdata).
+// A device found by the search whose generation can't be determined
+// (network hiccup, unexpected response format) is INCLUDED, since a
+// silently-missing room is the worse failure; a remembered address that
+// doesn't answer is simply not used.
+async function keepWantedGeneration(devices, { mustAnswer }) {
+  const wantedGen = SONOS_SYSTEM === 's1' ? 1 : 2;
+  const gens = await Promise.all(devices.map((d) => getSoftwareGeneration(d, mustAnswer ? 2000 : 4000)));
+  return devices.filter((device, i) => {
+    if (gens[i] === null) return !mustAnswer;
+    if (gens[i] === wantedGen) return true;
+    debugLog.info('sonos', `Excluding S${gens[i]} device at ${device.host} (SWGen=${gens[i]}) -- this container is configured for S${wantedGen} (SONOS_SYSTEM=${SONOS_SYSTEM})`);
+    return false;
+  });
+}
+
+// The rooms in a topology answer: key -> member. The second speaker of a
+// stereo pair and a Boost are listed as members too, marked Invisible, and
+// a pair's two halves share one room name -- only the visible one is the room.
+function visibleMembers(groups) {
+  const members = new Map();
+  for (const zone of groups || []) {
+    for (const m of toArray(zone.ZoneGroupMember)) {
+      if (!m || !m.ZoneName || String(m.Invisible) === '1') continue;
+      const key = m.ZoneName.toLowerCase();
+      if (!members.has(key)) members.set(key, m);
     }
-    const s2Seeds = seeds; // name kept: downstream code reads this list
+  }
+  return members;
+}
 
-    if (s2Seeds.length === 0) throw new Error(`No S${wantedGen} Sonos devices found (only other-generation device(s) responded, or generation could not be determined for any). Check the SONOS_SYSTEM setting.`);
+// Asks the seeds for the household's topology, all at once, and merges the
+// answers (which speaker answers can vary).
+async function membersFromSeeds(seeds) {
+  const answers = await Promise.all(seeds.map((d) => withTimeout(d.getAllGroups(), DEVICE_CALL_TIMEOUT_MS, 'getAllGroups').catch((err) => {
+    debugLog.warn('sonos', `getAllGroups() failed for ${d.host}: ${err.message}`);
+    return [];
+  })));
+  const members = new Map();
+  answers.forEach((groups) => visibleMembers(groups).forEach((m, key) => { if (!members.has(key)) members.set(key, m); }));
+  return members;
+}
 
-    // Ask EVERY S2 seed for its own topology and merge all of them --
-    // still needed for reliability, since which speaker happens to
-    // answer SSDP first can vary.
-    devicesByName = new Map();
-    displayNameByKey = new Map();
-    for (const seedDevice of s2Seeds) {
+function deviceFor(member) {
+  const uri = new URL(member.Location);
+  return new Sonos(uri.hostname, parseInt(uri.port, 10) || 1400);
+}
+
+let speakersFoundCallback = null;
+function onSpeakersFound(cb) { speakersFoundCallback = cb; }
+
+let initInFlight = null;
+function init() {
+  if (!initInFlight) initInFlight = doInit().finally(() => { initInFlight = null; });
+  return initInFlight;
+}
+
+async function doInit() {
+  const t0 = Date.now();
+  try {
+    if (process.env.SONOS_DEMO === '1') throw new Error('SONOS_DEMO=1 (demo rooms, no search)');
+    const known = readJsonFile(knownSpeakersFile(), Array.isArray, [])
+      .filter((h) => h && h.host).slice(0, 64).map((h) => new Sonos(h.host, h.port || 1400));
+    let members = known.length > 0
+      ? await membersFromSeeds((await keepWantedGeneration(known, { mustAnswer: true })).slice(0, 3))
+      : new Map();
+    if (members.size === 0) {
+      const found = await new AsyncDeviceDiscovery().discoverMultiple({ timeout: DISCOVERY_TIMEOUT_MS });
+      if (!found || found.length === 0) throw new Error('No Sonos devices found on network');
+      const seeds = await keepWantedGeneration(found, { mustAnswer: false });
+      if (seeds.length === 0) throw new Error(`No ${SONOS_SYSTEM.toUpperCase()} Sonos devices found (only other-generation device(s) responded). Check the SONOS_SYSTEM setting.`);
+      members = await membersFromSeeds(seeds);
+    }
+
+    const byName = new Map();
+    const names = new Map();
+    members.forEach((member, key) => {
       try {
-        const groups = await seedDevice.getAllGroups();
-        for (const zone of groups) {
-          for (const member of zone.ZoneGroupMember) {
-            const key = member.ZoneName.toLowerCase();
-            if (devicesByName.has(key)) continue;
-            try {
-              const uri = new URL(member.Location);
-              devicesByName.set(key, new Sonos(uri.hostname, parseInt(uri.port, 10)));
-              displayNameByKey.set(key, member.ZoneName);
-            } catch (err) {
-              debugLog.warn('sonos', `Could not construct device for zone member ${member.ZoneName}: ${err.message}`);
-            }
-          }
-        }
+        byName.set(key, deviceFor(member));
+        names.set(key, member.ZoneName);
       } catch (err) {
-        debugLog.warn('sonos', `getAllGroups() failed for an S2 seed device: ${err.message}`);
+        debugLog.warn('sonos', `Could not construct device for zone member ${member.ZoneName}: ${err.message}`);
       }
-    }
+    });
+    if (byName.size === 0) throw new Error('Zone topology returned no usable devices');
 
-    if (devicesByName.size === 0) throw new Error('Zone topology returned no usable devices');
-
+    // Whatever was cached while on demo data is demo data.
+    favoritesCache = { items: null, at: 0, refreshing: false };
+    invalidatePlaylistsCache();
+    containerItemsCache.clear();
+    lastRoomsByName = new Map();
+    lastCoordinatorMap = {};
+    devicesByName = byName;
+    displayNameByKey = names;
     usingMock = false;
-    debugLog.info('sonos', `Found ${devicesByName.size} S2 device(s) via merged topology: ${[...devicesByName.keys()].join(', ')}`);
+    searching = false;
+    debugLog.info('sonos', `Found ${devicesByName.size} speaker(s) in ${((Date.now() - t0) / 1000).toFixed(1)} s: ${[...displayNameByKey.values()].join(', ')}`);
+    rememberSpeakers();
 
     // Real-time push updates for play state, volume, and topology --
     // see the comment above attachDeviceEventListeners for the full
-    // reasoning. Attaching the first device's listener also triggers
-    // the library's global ZoneGroupTopology subscription automatically.
-    devicesByName.forEach((device, key) => {
-      const name = displayNameByKey.get(key) || key;
-      attachDeviceEventListeners(name, device);
-    });
+    // reasoning.
     attachTopologyListener();
+    attachAllDevices();
     startSubscriptionWatchdog();
 
     // Warm the Favorites and Playlists caches in the background so the
@@ -313,22 +421,42 @@ async function init() {
     // fire-and-forget, doesn't block startup or affect the
     // fallback-to-mock logic below.
     const anyRoomName = displayNameByKey.values().next().value;
-    if (anyRoomName) {
-      // Kept as one promise so the album-art warm-up (getWarmArtUrls)
-      // can start right after, from the same freshly cached lists.
-      startupWarmup = Promise.allSettled([
-        getFavorites(anyRoomName).catch((err) => {
-          debugLog.warn('sonos', `Startup favorites warm-up failed (will retry on first real request): ${err.message}`);
-        }),
-        getPlaylists(anyRoomName).catch((err) => {
-          debugLog.warn('sonos', `Startup playlists warm-up failed (will retry on first real request): ${err.message}`);
-        })
-      ]);
-    }
+    // Kept as one promise so the album-art warm-up (getWarmArtUrls)
+    // can start right after, from the same freshly cached lists.
+    startupWarmup = Promise.allSettled([getFavorites(anyRoomName), getPlaylists(anyRoomName)]);
+    if (speakersFoundCallback) speakersFoundCallback();
   } catch (err) {
     usingMock = true;
-    debugLog.warn('sonos', `Falling back to MOCK data: ${err.message}`);
+    searching = false;
+    debugLog.warn('sonos', `No speakers, showing DEMO rooms: ${err.message}`);
+    keepLookingForSpeakers();
   }
+}
+
+// After a power cut the speakers can take longer to come up than the
+// server. Keep looking until they answer.
+const DEMO_RETRY_MS = 30 * 1000;
+let demoRetryTimer = null;
+function keepLookingForSpeakers() {
+  if (demoRetryTimer || stopping || process.env.SONOS_DEMO === '1') return;
+  demoRetryTimer = setTimeout(() => {
+    demoRetryTimer = null;
+    if (usingMock) init();
+  }, DEMO_RETRY_MS);
+}
+
+// The first speaker to subscribe also carries the three household-wide
+// subscriptions, but the library only knows there IS a first one after its
+// subscribe has answered: attached all at once, every speaker took them and
+// each grouping change arrived once per speaker. So one goes first.
+async function attachAllDevices() {
+  const entries = [...devicesByName.entries()];
+  const attach = ([key, device]) => attachDeviceEventListeners(displayNameByKey.get(key) || key, device);
+  attach(entries[0]);
+  for (let i = 0; i < 30 && !(Listener._deviceSubscriptions || []).length; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  entries.slice(1).filter(([key, device]) => devicesByName.get(key) === device).forEach(attach);
 }
 
 // ---- Re-check speakers without a restart (the panel's refresh button) ----
@@ -359,7 +487,7 @@ async function doRescanSpeakers() {
     return { ok: true, added: [...displayNameByKey.values()].sort(), removed: [], total: devicesByName.size, leftDemo: true };
   }
   let groups = null;
-  for (const device of devicesByName.values()) {
+  for (const device of devicesByLiveness()) {
     try {
       groups = await withTimeout(device.getAllGroups(), DEVICE_CALL_TIMEOUT_MS, 'getAllGroups');
       break;
@@ -372,31 +500,11 @@ async function doRescanSpeakers() {
     return { ok: false, error: 'None of the known speakers answered', added: [], removed: [], total: devicesByName.size };
   }
 
-  const members = new Map(); // key -> ZoneGroupMember, first one wins (same as init)
-  for (const zone of groups) {
-    for (const m of zone.ZoneGroupMember) {
-      const key = m.ZoneName.toLowerCase();
-      if (!members.has(key)) members.set(key, m);
-    }
-  }
-  const added = [];
-  const removed = [];
-  for (const [key, member] of members) {
-    if (devicesByName.has(key)) {
-      healDeviceAddressIfChanged(member);
-      continue;
-    }
-    try {
-      const uri = new URL(member.Location);
-      const device = new Sonos(uri.hostname, parseInt(uri.port, 10));
-      devicesByName.set(key, device);
-      displayNameByKey.set(key, member.ZoneName);
-      attachDeviceEventListeners(member.ZoneName, device);
-      added.push(member.ZoneName);
-    } catch (err) {
-      debugLog.warn('sonos', `Speaker re-check: could not add ${member.ZoneName}: ${err.message}`);
-    }
-  }
+  const before = new Set(displayNameByKey.values());
+  const members = visibleMembers(groups);
+  absorbTopology(groups);
+  const added = [...displayNameByKey.values()].filter((n) => !before.has(n));
+  const removed = [...before].filter((n) => !devicesByName.has(n.toLowerCase())); // renamed rooms
   // Sonos also drops a speaker that's merely switched off or rebooting
   // from the topology, so one miss only reports it as not responding (it
   // stays known, hidden as unreachable, and comes back by itself when it
@@ -421,6 +529,7 @@ async function doRescanSpeakers() {
     await dropDeviceSubscriptions(device, name);
     removed.push(name);
   }
+  rememberSpeakers();
   if (added.length || removed.length || notResponding.length) {
     debugLog.info('sonos', `Speaker re-check done: added ${added.join(', ') || 'none'}; not responding ${notResponding.join(', ') || 'none'}; removed ${removed.join(', ') || 'none'}; ${devicesByName.size} total`);
   } else {
@@ -430,23 +539,24 @@ async function doRescanSpeakers() {
 }
 const missingOnLastRescan = new Set(); // keys absent from the topology at the previous re-check
 
-// A speaker gone from the household: stop renewing its subscriptions and
-// cancel them (best effort -- it's probably unplugged). Left alone when
-// it's the listener's first entry -- that one also carries the household-
-// wide topology/favorites/alarm subscriptions and is what topology events
-// are parsed with, so cancelling it would stop those until the watchdog's
-// next pass -- or while a resubscribe for it is under way, which would
-// put its timer or subscription straight back.
+// A speaker gone from the household, or a connection replaced because its
+// address changed: stop renewing its subscriptions and cancel them (best
+// effort -- it's probably unplugged). Left alone while a resubscribe for it
+// is under way, which would put its timer or subscription straight back.
+// The library's first entry also carries the household-wide subscriptions;
+// when that one goes, the next speaker in line takes them over at once.
 async function dropDeviceSubscriptions(device, name) {
   const subs = Listener._deviceSubscriptions;
   if (!Array.isArray(subs)) return;
   const i = subs.findIndex((s) => s.device === device);
-  if (i <= 0 || subscriptionCheckInFlight.has(device)) return;
+  if (i < 0 || subscriptionCheckInFlight.has(device) || (i === 0 && subs.length < 2)) return;
   const sub = subs[i];
   if (sub._renewTimer) clearInterval(sub._renewTimer);
+  if (i === 0) subs.splice(0, 1);
   await Promise.allSettled(Object.keys(sub.subscriptions || {}).map((sid) =>
     withTimeout(sub.cancelSubscription(sid), DEVICE_CALL_TIMEOUT_MS, `unsubscribe ${sid} (${name})`)));
-  if (subs.length > 1) subs.splice(subs.indexOf(sub), 1);
+  if (subs.includes(sub)) subs.splice(subs.indexOf(sub), 1);
+  if (i === 0 && subs[0]) ensureSubscribed(subs[0].device, 'the next speaker', 'taking over household events');
 }
 
 // Sources refresh button: drop every cached browse list (favorites,
@@ -466,12 +576,14 @@ function refreshMusicSources() {
 
 async function doRefreshMusicSources() {
   if (usingMock) return { favorites: { total: 0, added: null, removed: null }, playlists: { total: 0, added: null, removed: null } };
-  const roomName = displayNameByKey.values().next().value;
+  const roomName = anyRoom();
   const favoritesBefore = favoritesCache.items;
   const playlistsBefore = playlistsCache.items;
   invalidateContainerCache('');
   invalidatePlaylistsCache();
-  if (!favoritesCache.refreshing) favoritesCache = { items: null, at: 0, refreshing: false };
+  // A read already out may have started before the change being looked for.
+  if (favoritesCache.refreshing) await favoritesCache.refreshing.catch(() => {});
+  favoritesCache = { items: null, at: 0, refreshing: false };
   debugLog.info('sonos', 'Music sources refresh requested (Favorites and Playlists)');
   const [favorites, playlists] = await Promise.all([refreshFavoritesCache(roomName), refreshPlaylistsCache(roomName)]);
   const result = { favorites: listDiff(favoritesBefore, favorites), playlists: listDiff(playlistsBefore, playlists) };
@@ -497,6 +609,24 @@ function findDevice(roomName) {
   return devicesByName.get((roomName || '').toLowerCase()) || null;
 }
 
+// The speaker that plays for this room: its group's coordinator. Play,
+// pause, skip, play mode, sleep timer, the queue and group volume all live
+// there; a grouped member refuses them.
+function controlDevice(roomName) {
+  return findDevice(coordinatorNameFor(roomName)) || findDevice(roomName);
+}
+
+// Speakers for household-wide questions, the ones that answered last first.
+function devicesByLiveness() {
+  const rank = (d) => (lastReachable.get(d) === true ? 0 : (lastReachable.get(d) === false ? 2 : 1));
+  return [...devicesByName.values()].sort((a, c) => rank(a) - rank(c));
+}
+function anyRoom() {
+  const device = anyDevice();
+  const entry = [...devicesByName.entries()].find(([, d]) => d === device);
+  return entry ? displayNameByKey.get(entry[0]) : undefined;
+}
+
 // The art proxy only ever fetches from these (its SSRF allow-list), so
 // it follows address changes healed by healDeviceAddressIfChanged.
 function getDeviceHosts() {
@@ -512,14 +642,14 @@ let startupWarmup = Promise.resolve();
 async function getWarmArtUrls() {
   if (usingMock) return [];
   await startupWarmup;
-  const roomName = displayNameByKey.values().next().value;
+  const roomName = anyRoom();
   const urls = [];
   const favorites = await getFavorites(roomName).catch(() => []);
   favorites.forEach((f) => urls.push(f.albumArtUrl));
   const playlists = await getPlaylists(roomName).catch(() => []);
   for (const pl of playlists) {
     urls.push(pl.albumArtUrl);
-    const tracks = await getCachedContainerItems(roomName, pl.id).catch(() => []);
+    const tracks = await getContainerPage(roomName, pl.id).then((p) => p.items).catch(() => []);
     tracks.forEach((t) => urls.push(t.albumArtUrl));
   }
   return urls.filter(Boolean);
@@ -676,10 +806,33 @@ async function sleepTimerFromEvents(device, ev, roomName) {
   }
 }
 
+// 'transitioning' counts as playing: it is what a speaker reports while it
+// loads the next song or buffers a station. Counted as paused, the playing
+// dot and the Play button blinked at every track change.
+function isPlayingState(state) {
+  return state === 'playing' || state === 'transitioning';
+}
+
+// When each room-list value was last announced by the speaker itself, so a
+// poll that was already out can tell which of its answers are older. Per
+// value: a queue event says nothing about the volume.
+const valueEventAt = new WeakMap(); // device -> { playing, volume, muted } in ms
+function noteValueEvent(device, field) {
+  const at = valueEventAt.get(device) || {};
+  at[field] = Date.now();
+  valueEventAt.set(device, at);
+}
+
 function attachDeviceEventListeners(name, device) {
+  // A connection that has been replaced (new address) or dropped has no say.
+  const current = () => findDevice(name) === device;
   device.on('PlayState', (state) => {
+    if (!current()) return;
+    noteValueEvent(device, 'playing');
     try {
-      const playing = state === 'playing';
+      const playing = isPlayingState(state);
+      const was = lastRoomsByName.get(name);
+      if (was && was.playing === playing) return;
       invalidateNowPlaying(name);
       const existing = lastRoomsByName.get(name) || { name, volume: 0, playing: false, muted: false, reachable: true, coordinator: name };
       lastRoomsByName.set(name, { ...existing, playing });
@@ -690,6 +843,8 @@ function attachDeviceEventListeners(name, device) {
   });
 
   device.on('Volume', (volume) => {
+    if (!current()) return;
+    noteValueEvent(device, 'volume');
     try {
       const existing = lastRoomsByName.get(name) || { name, volume: 0, playing: false, muted: false, reachable: true, coordinator: name };
       lastRoomsByName.set(name, { ...existing, volume });
@@ -700,6 +855,8 @@ function attachDeviceEventListeners(name, device) {
   });
 
   device.on('Muted', (muted) => {
+    if (!current()) return;
+    noteValueEvent(device, 'muted');
     try {
       const existing = lastRoomsByName.get(name) || { name, volume: 0, playing: false, muted: false, reachable: true, coordinator: name };
       lastRoomsByName.set(name, { ...existing, muted });
@@ -767,8 +924,9 @@ function attachDeviceEventListeners(name, device) {
   // heard a single event.
   device.on('QueueChanged', () => {
     try {
-      invalidateContainerCache('Q:0');
-      if (queueChangedCallback) queueChangedCallback(name);
+      invalidateQueue(name);
+      // A grouped member's own queue isn't what the group plays.
+      if (queueChangedCallback && coordinatorNameFor(name) === name) queueChangedCallback(name);
     } catch (err) {
       debugLog.warn('sonos', `Error handling Queue event for ${name}: ${err.message}`);
     }
@@ -962,6 +1120,7 @@ let stopping = false; // no new subscription work once shutdown has begun
 const SHUTDOWN_UNSUBSCRIBE_MS = 4000;
 async function shutdown() {
   stopping = true;
+  if (demoRetryTimer) clearTimeout(demoRetryTimer);
   if (usingMock || !Listener || typeof Listener.isListening !== 'function' || !Listener.isListening()) return;
   const subs = Array.isArray(Listener._deviceSubscriptions) ? Listener._deviceSubscriptions : [];
   const cancels = [];
@@ -1002,7 +1161,7 @@ async function dropDuplicateSubscriptions(sub, name) {
 async function ensureSubscribed(device, name, reason) {
   if (usingMock || stopping || !device || subscriptionCheckInFlight.has(device)) return;
   const last = subscriptionCheckAt.get(device) || 0;
-  if (reason !== 'periodic' && Date.now() - last < SUBSCRIPTION_RETRY_COOLDOWN_MS) return;
+  if (reason !== 'periodic' && reason !== 'taking over household events' && Date.now() - last < SUBSCRIPTION_RETRY_COOLDOWN_MS) return;
   subscriptionCheckInFlight.add(device);
   subscriptionCheckAt.set(device, Date.now());
   try {
@@ -1122,6 +1281,7 @@ function attachTopologyListener() {
       });
       if (Object.keys(map).length === 0) return;
 
+      topologySeq++;
       lastCoordinatorMap = map;
       // Membership changes move the group volume (it's derived from the
       // members' levels) and can change who the coordinator is.
@@ -1161,12 +1321,13 @@ async function guarded(actionLabel, fn) {
 // a race against a short timeout so a dead device fails fast and
 // predictably instead.
 function withTimeout(promise, ms, label) {
+  let timer;
   return Promise.race([
     promise,
     new Promise((_, reject) => {
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
     })
-  ]);
+  ]).finally(() => clearTimeout(timer));
 }
 // Which Sonos generation this container controls: 's2' (default) or
 // 's1'. Affects discovery filtering, the local-library codec limits
@@ -1304,7 +1465,14 @@ async function readDeviceLive(device, name) {
   const stale = (device._volume !== undefined && device._volume !== volume)
     || (device._mute !== undefined && device._mute !== muted)
     || (settled && device._state !== undefined && device._state !== state);
-  if (quiet && stale) ensureSubscribed(device, name, 'poll disagreed with event cache');
+  if (quiet && stale) {
+    ensureSubscribed(device, name, 'poll disagreed with event cache');
+    // Seen and dealt with: left as it was, one missed event had this repeat
+    // on every poll for hours. The library compares the next event with these.
+    device._volume = volume;
+    device._mute = muted;
+    if (settled) device._state = state;
+  }
   // The same evidence for the event-fed transport state getNowPlaying uses.
   // No quiet-period here, unlike the resubscribe above: a playlist start
   // keeps queue events flowing while the PLAYING event itself came 4-8 s
@@ -1322,27 +1490,33 @@ async function readDeviceLive(device, name) {
     markEventTransportStale(device, name, 'live play state differs', 'TransportState');
   }
 
-  return { volume, playing: state ? state === 'playing' : previous.playing, muted, reachable: true };
+  return { volume, playing: state ? isPlayingState(state) : previous.playing, muted, reachable: true };
 }
+
+// Bumped whenever the grouping is known to have changed, so a topology read
+// that was already out when that happened doesn't undo it.
+let topologySeq = 0;
 
 async function getCoordinatorMap() {
   // Tries every device in turn (not just the first) so one unreachable
   // device doesn't take down topology lookups for everyone -- and each
   // attempt is timeout-protected so a genuinely dead device fails fast
   // rather than hanging the whole call.
-  for (const device of devicesByName.values()) {
+  for (const device of devicesByLiveness()) {
     try {
+      const seq = topologySeq;
       const groups = await withTimeout(device.getAllGroups(), DEVICE_CALL_TIMEOUT_MS, 'getAllGroups');
-      const map = {};
-      groups.forEach((zone) => {
-        const coordinatorMember = zone.ZoneGroupMember.find((m) => m.UUID === zone.Coordinator);
-        const coordinatorName = coordinatorMember ? coordinatorMember.ZoneName : null;
-        zone.ZoneGroupMember.forEach((member) => {
-          map[member.ZoneName] = coordinatorName || member.ZoneName;
-          healDeviceAddressIfChanged(member);
-        });
-      });
+      const map = absorbTopology(groups);
+      if (seq !== topologySeq || Object.keys(map).length === 0) return lastCoordinatorMap;
       lastCoordinatorMap = map;
+      let moved = false;
+      lastRoomsByName.forEach((room, name) => {
+        if (!map[name] || room.coordinator === map[name]) return;
+        moved = true;
+        lastRoomsByName.set(name, { ...room, coordinator: map[name] });
+      });
+      // The group volume is derived from its members' levels.
+      if (moved) invalidateGroupVolume(null);
       return map;
     } catch (err) {
       debugLog.warn('sonos', `getAllGroups() failed on one device, trying another: ${err.message}`);
@@ -1352,6 +1526,55 @@ async function getCoordinatorMap() {
   // topology rather than an empty map, which would incorrectly show
   // every room as ungrouped.
   return lastCoordinatorMap;
+}
+
+// Takes in one topology answer: speakers whose address moved, rooms that
+// weren't there when the container started (switched off, or added since)
+// or have a new name, and which UUID is which room. Returns
+// { room -> its coordinator's room }.
+function absorbTopology(groups) {
+  const map = {};
+  const now = Date.now();
+  const members = visibleMembers(groups);
+  for (const zone of groups) {
+    const list = toArray(zone.ZoneGroupMember);
+    const coordinator = list.find((m) => m.UUID === zone.Coordinator);
+    for (const m of list) {
+      if (!m.ZoneName) continue;
+      uuidNameCache.set(m.UUID, { name: m.ZoneName, at: now });
+      if (String(m.Invisible) !== '1') map[m.ZoneName] = coordinator ? coordinator.ZoneName : m.ZoneName;
+    }
+  }
+  members.forEach((member, key) => {
+    if (devicesByName.has(key)) {
+      healDeviceAddressIfChanged(member);
+      return;
+    }
+    try {
+      const device = deviceFor(member);
+      for (const [oldKey, old] of devicesByName) {
+        if (old.host !== device.host || members.has(oldKey)) continue;
+        const oldName = displayNameByKey.get(oldKey) || oldKey;
+        debugLog.info('sonos', `Room "${oldName}" is now called "${member.ZoneName}"`);
+        forgetRoom(oldKey);
+        dropDeviceSubscriptions(old, oldName).catch(() => {});
+      }
+      devicesByName.set(key, device);
+      displayNameByKey.set(key, member.ZoneName);
+      attachDeviceEventListeners(member.ZoneName, device);
+      debugLog.info('sonos', `Speaker added: ${member.ZoneName} (${device.host})`);
+    } catch (err) {
+      debugLog.warn('sonos', `Could not add ${member.ZoneName}: ${err.message}`);
+    }
+  });
+  rememberSpeakers();
+  return map;
+}
+
+function forgetRoom(key) {
+  lastRoomsByName.delete(displayNameByKey.get(key) || key);
+  devicesByName.delete(key);
+  displayNameByKey.delete(key);
 }
 
 // A room that's been unplugged and reconnected often comes back with a
@@ -1380,6 +1603,7 @@ function healDeviceAddressIfChanged(member) {
     const fresh = new Sonos(newHost, newPort);
     devicesByName.set(key, fresh);
     attachDeviceEventListeners(member.ZoneName, fresh);
+    dropDeviceSubscriptions(existing, member.ZoneName).catch(() => {});
   } catch (err) {
     debugLog.warn('sonos', `healDeviceAddressIfChanged failed for ${member.ZoneName}: ${err.message}`);
   }
@@ -1396,108 +1620,93 @@ function getGroupMemberNames(roomName) {
   return Object.keys(lastCoordinatorMap).filter((name) => lastCoordinatorMap[name] === coordinator);
 }
 
+// Speaker UUID <-> room name, filled from every topology answer (one arrives
+// at least every 15 s), so Line-In needs no lookup of its own.
+const uuidNameCache = new Map(); // uuid -> { name, at }
 async function getDeviceUUID(roomName) {
-  const anyDevice = devicesByName.values().next().value;
-  if (!anyDevice) return null;
-  const groups = await anyDevice.getAllGroups();
-  for (const zone of groups) {
-    const member = zone.ZoneGroupMember.find((m) => m.ZoneName.toLowerCase() === roomName.toLowerCase());
-    if (member) return member.UUID;
+  const wanted = String(roomName || '').toLowerCase();
+  const find = () => [...uuidNameCache.entries()]
+    .filter(([, v]) => v.name.toLowerCase() === wanted)
+    .sort((x, y) => y[1].at - x[1].at).map(([uuid]) => uuid)[0] || null;
+  // Fresh, and by the visible half of a stereo pair.
+  for (const device of devicesByLiveness()) {
+    try {
+      const groups = await withTimeout(device.getAllGroups(), DEVICE_CALL_TIMEOUT_MS, 'getAllGroups');
+      const member = visibleMembers(groups).get(wanted);
+      return member ? member.UUID : null;
+    } catch (err) { /* try the next one */ }
   }
-  return null;
+  return find();
 }
 
-// Line-In now-playing resolved this with a full getAllGroups topology
-// call on every lookup. Speaker UUIDs never change and names rarely do,
-// so the answer is kept for a minute (a miss always asks again).
-const UUID_NAME_CACHE_MS = 60 * 1000;
-const uuidNameCache = new Map(); // uuid -> { name, at }
 async function getRoomNameByUUID(uuid) {
+  if (!uuidNameCache.has(uuid)) await getCoordinatorMap();
   const cached = uuidNameCache.get(uuid);
-  if (cached && Date.now() - cached.at < UUID_NAME_CACHE_MS) return cached.name;
-  const anyDevice = devicesByName.values().next().value;
-  if (!anyDevice) return null;
-  const groups = await anyDevice.getAllGroups();
-  const now = Date.now();
-  let found = null;
-  for (const zone of groups) {
-    for (const m of zone.ZoneGroupMember) {
-      uuidNameCache.set(m.UUID, { name: m.ZoneName, at: now });
-      if (m.UUID === uuid) found = m.ZoneName;
-    }
-  }
-  return found;
+  return cached ? cached.name : null;
 }
 
 // A poll lasts as long as its slowest speaker (seconds, with one
 // unplugged). A Volume/PlayState event that lands while a device's read
 // is still out is NEWER than that read -- merging the read over it would
 // flip the screen back to the old value until the next event, which may
-// never come. So for any device that sent an event after its read
-// started, the event-fed fields win.
+// never come. So each value the speaker announced after its read started
+// wins over the read.
 async function readDeviceLiveKeepingNewerEvents(device, name) {
   const startedAt = Date.now();
   const live = await readDeviceLive(device, name);
   const current = lastRoomsByName.get(name);
-  if (current && live.reachable !== false && (lastEventAt.get(device) || 0) > startedAt) {
-    return { ...live, volume: current.volume, playing: current.playing, muted: current.muted };
+  const at = valueEventAt.get(device);
+  if (!current || !at || live.reachable === false) return live;
+  for (const field of ['playing', 'volume', 'muted']) {
+    if ((at[field] || 0) >= startedAt) live[field] = current[field];
   }
   return live;
 }
 
-// The poll is the fallback when group-volume events are missing: if a
-// member's own volume changed since the last look, its coordinator's
-// cached group volume is out of date.
-function forgetGroupVolumesWhereMembersMoved(freshRooms) {
-  for (const r of freshRooms) {
-    const prev = lastRoomsByName.get(r.name);
-    if (prev && prev.volume !== r.volume) invalidateGroupVolume(r.coordinator || r.name);
-  }
-}
-
-// Likewise for play state: screens get now-playing by push, and pushes
-// are triggered by speaker events. After a playlist rebuilt the queue the
-// PLAYING event came 4-8 s late (hardware-observed), so the last push
-// still said paused while the room list -- fed by this poll -- already
-// said playing. A coordinator whose polled play state moved gets a push
-// now instead of waiting for the event.
-function pushNowPlayingWherePlayStateMoved(freshRooms) {
-  for (const r of freshRooms) {
-    const prev = lastRoomsByName.get(r.name);
-    if (!prev || prev.playing === r.playing || r.reachable === false) continue;
-    invalidateNowPlaying(r.name);
-    if ((r.coordinator || r.name) === r.name && nowPlayingChangedCallback) nowPlayingChangedCallback(r.name);
+// Reads one speaker and stores its row straight away, against the grouping
+// known at that moment. A whole poll used to be stored in one go at the
+// end, putting back values that had changed while its slowest speaker was
+// still being waited for.
+async function pollRoom(key, device) {
+  const name = displayNameByKey.get(key) || key;
+  const live = await readDeviceLiveKeepingNewerEvents(device, name);
+  if (devicesByName.get(key) !== device) return; // replaced or removed meanwhile
+  const prev = lastRoomsByName.get(name);
+  const room = { name, ...live, coordinator: lastCoordinatorMap[name] || name };
+  // The poll is the fallback when group-volume events are missing: if a
+  // member's own volume changed since the last look, its coordinator's
+  // cached group volume is out of date.
+  if (prev && prev.volume !== room.volume) invalidateGroupVolume(room.coordinator);
+  // Likewise for play state: screens get now-playing by push, and pushes
+  // are triggered by speaker events. After a playlist rebuilt the queue the
+  // PLAYING event came 4-8 s late (hardware-observed), so the last push
+  // still said paused while the room list -- fed by this poll -- already
+  // said playing. A coordinator whose polled play state moved gets a push
+  // now instead of waiting for the event.
+  const moved = prev && prev.playing !== room.playing && room.reachable !== false;
+  lastRoomsByName.set(name, room);
+  if (moved) {
+    invalidateNowPlaying(name);
+    if (room.coordinator === name && nowPlayingChangedCallback) nowPlayingChangedCallback(name);
   }
 }
 
 async function getRooms() {
-  if (usingMock) return [...mockState.rooms].sort((a, b) => a.name.localeCompare(b.name));
+  if (usingMock) return getLastKnownRooms();
   return guarded('getRooms', async () => {
-    const coordinatorMap = await getCoordinatorMap();
-    // Two fixes here: devicesByName is already keyed by name, so calling
-    // device.getName() per device was an entirely unnecessary network
-    // round-trip every poll tick (names don't change mid-session).
-    // Fetching every device's volume/state also now happens in parallel
-    // instead of one-at-a-time -- on a 9-room system this was up to 18
-    // sequential network calls per tick; now it's just whichever single
-    // device responds slowest.
-    const rooms = await Promise.all(
-      [...devicesByName.entries()].map(async ([key, device]) => {
-        const name = displayNameByKey.get(key) || key;
-        const live = await readDeviceLiveKeepingNewerEvents(device, name);
-        return { name, ...live, coordinator: coordinatorMap[name] || name };
-      })
-    );
-    rooms.sort((a, b) => a.name.localeCompare(b.name));
-    // A grouping change seen here first (ZonesChanged normally clears it)
-    // or a member's volume moving underneath it means the cached group
-    // volume is no longer the truth.
-    const topologyChanged = rooms.some((r) => { const prev = lastRoomsByName.get(r.name); return prev && prev.coordinator !== r.coordinator; });
-    if (topologyChanged) invalidateGroupVolume(null);
-    else forgetGroupVolumesWhereMembersMoved(rooms);
-    pushNowPlayingWherePlayStateMoved(rooms);
-    lastRoomsByName = new Map(rooms.map((r) => [r.name, r]));
-    return sanitizeRoomsForClient(rooms);
+    const topology = getCoordinatorMap();
+    // A speaker already known to be gone would hold the answer up for its
+    // full timeout every time; its own read carries on and is stored when it
+    // ends, and coming back is announced with a push.
+    const polls = [...devicesByName.entries()].map(([key, device]) => {
+      const gone = lastReachable.get(device) === false;
+      const poll = pollRoom(key, device);
+      if (!gone) return poll;
+      poll.then(() => { if (lastReachable.get(device) === true) notifyLiveUpdate(); }).catch(() => {});
+      return null;
+    });
+    await Promise.all([topology, ...polls]);
+    return getLastKnownRooms();
   });
 }
 
@@ -1517,20 +1726,10 @@ async function getRoomsTargeted(targetRoomNames) {
 
   return guarded('getRoomsTargeted', async () => {
     const targets = new Set(targetRoomNames);
-    const updates = await Promise.all(
-      [...devicesByName.entries()]
-        .filter(([key]) => targets.has(displayNameByKey.get(key) || key))
-        .map(async ([key, device]) => {
-          const name = displayNameByKey.get(key) || key;
-          const live = await readDeviceLiveKeepingNewerEvents(device, name);
-          return { name, ...live, coordinator: lastCoordinatorMap[name] || name };
-        })
-    );
-
-    forgetGroupVolumesWhereMembersMoved(updates);
-    pushNowPlayingWherePlayStateMoved(updates);
-    updates.forEach((room) => lastRoomsByName.set(room.name, room));
-    return sanitizeRoomsForClient([...lastRoomsByName.values()].sort((a, b) => a.name.localeCompare(b.name)));
+    await Promise.all([...devicesByName.entries()]
+      .filter(([key]) => targets.has(displayNameByKey.get(key) || key))
+      .map(([key, device]) => pollRoom(key, device)));
+    return getLastKnownRooms();
   });
 }
 
@@ -1544,6 +1743,7 @@ async function getGroupVolume(roomName) {
     const room = mockState.rooms.find((r) => r.name === roomName);
     return room ? room.volume : 0;
   }
+  roomName = coordinatorNameFor(roomName);
   const device = findDevice(roomName);
   if (!device) return 0;
   // Answered from the event-fed cache when fresh (see groupVolumeByRoom):
@@ -1588,7 +1788,7 @@ async function setGroupVolume(roomName, volume) {
     if (room) room.volume = clamped;
     return;
   }
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   // Dropped before AND after: a GET racing the set must not be answered
   // with the old level, and the event carrying the new one refills it.
@@ -1612,17 +1812,6 @@ const roomPlaylistContext = new Map();
 // the room is still on a queue from the same service.
 const roomFavoriteContext = new Map();
 
-// Same idea for the Local Music Library: playTracksAsQueue remembers
-// what it queued (uri -> {title, artist, album, albumArtUrl}) so
-// getNowPlaying can recover display metadata, because -- confirmed on
-// real hardware for playlist queues, see the note inside getNowPlaying
-// -- Sonos returns EMPTY TrackMetaData for queue-based playback even
-// when real metadata was sent while building the queue. In-memory only:
-// a container restart mid-playback loses it (display falls back to
-// blank until something is re-queued). Phase 2's index makes this
-// recovery permanent by looking the URI up in the database instead.
-const roomLocalQueueContext = new Map();
-
 // Cached briefly (30s) since this gets checked on every now-playing
 // poll (every 1-2s) while a playlist plays -- same reasoning as the
 // Favorites cache above. Shared/general-purpose: also used directly by
@@ -1632,34 +1821,35 @@ const roomLocalQueueContext = new Map();
 const CONTAINER_ITEMS_CACHE_MS = 30000;
 const containerItemsCache = new Map(); // containerId -> { items, at }
 
-async function getCachedContainerItems(roomName, containerId) {
-  const now = Date.now();
-  const cached = containerItemsCache.get(containerId);
-  if (cached && now - cached.at < CONTAINER_ITEMS_CACHE_MS) {
-    return cached.items;
+const CONTAINER_ITEMS_CACHE_MAX = 200;
+function cacheContainerPage(key, page) {
+  if (containerItemsCache.size >= CONTAINER_ITEMS_CACHE_MAX) {
+    const now = Date.now();
+    containerItemsCache.forEach((v, k) => { if (now - v.at >= CONTAINER_ITEMS_CACHE_MS) containerItemsCache.delete(k); });
+    while (containerItemsCache.size >= CONTAINER_ITEMS_CACHE_MAX) containerItemsCache.delete(containerItemsCache.keys().next().value);
   }
-  const items = await browseContainer(roomName, containerId);
-  containerItemsCache.set(containerId, { items, at: now });
-  return items;
+  containerItemsCache.set(key, { ...page, at: Date.now() });
 }
 
 // Paged variant used by the browsing UI. Cache key includes the start
 // offset so page 2 of a big artist list doesn't overwrite page 1.
+// `next` is the row to ask for next: some rows are left out of a page, so
+// counting the ones shown would ask for part of it again.
 async function getContainerPage(roomName, containerId, start = 0) {
-  // Local Playlists change with every edit and read straight from
-  // SQLite, so they're never cached.
-  if (String(containerId).startsWith('L:LOCALPLAYLIST')) {
-    return browseContainerPaged(roomName, containerId, start, 200);
-  }
+  const fetchPage = async () => {
+    const { items, total, returned } = await browseContainerPaged(roomName, containerId, start, 200);
+    return { items, total, next: start + returned };
+  };
+  // Local content comes straight from the panel's own index.
+  if (String(containerId).startsWith('L:')) return fetchPage();
   const key = `${containerId}|${start}`;
-  const now = Date.now();
   const cached = containerItemsCache.get(key);
-  if (cached && now - cached.at < CONTAINER_ITEMS_CACHE_MS) {
-    return { items: cached.items, total: cached.total };
+  if (cached && Date.now() - cached.at < CONTAINER_ITEMS_CACHE_MS) {
+    return { items: cached.items, total: cached.total, next: cached.next };
   }
-  const { items, total } = await browseContainerPaged(roomName, containerId, start, 200);
-  containerItemsCache.set(key, { items, total, at: now });
-  return { items, total };
+  const page = await fetchPage();
+  cacheContainerPage(key, page);
+  return page;
 }
 
 // The Music Library is content Sonos indexes itself from a network
@@ -1717,8 +1907,14 @@ function invalidatePlaylistsCache() {
   playlistsCache = { items: null, at: 0, refreshing: false };
 }
 
+// One speaker for household-wide reads and writes. It stays the same one as
+// long as it answers: speakers take a while to share a playlist change with
+// each other, so a list is read back from the speaker it was written to.
+let preferredDevice = null;
 function anyDevice() {
-  return devicesByName.values().next().value || null;
+  const known = preferredDevice && [...devicesByName.values()].includes(preferredDevice);
+  if (!known || lastReachable.get(preferredDevice) === false) preferredDevice = devicesByLiveness()[0] || null;
+  return preferredDevice;
 }
 
 // Strips the "SQ:" namespace -- browse returns ids like "SQ:3", but the
@@ -1731,7 +1927,7 @@ async function createSonosPlaylist(title) {
   if (usingMock) return { id: 'SQ:mock-new', title };
   const device = anyDevice();
   if (!device) throw new Error('No Sonos device available');
-  const created = await device.createPlaylist(title);
+  const created = await device.createPlaylist(Helpers.EncodeXml(title));
   if (!created.AssignedObjectID) throw new Error('Sonos did not return a playlist id');
   invalidateContainerCache('SQ:');
   invalidatePlaylistsCache();
@@ -1806,10 +2002,11 @@ async function renameSonosPlaylist(playlistId, currentTitle, newTitle) {
   await guarded(`renameSonosPlaylist(${playlistId})`, () =>
     withTimeout(device.contentDirectoryService()._request('UpdateObject', {
       ObjectID: playlistId,
-      CurrentTagValue: `dc:title,${currentTitle}`,
-      NewTagValue: `dc:title,${newTitle}`
+      CurrentTagValue: Helpers.EncodeXml(`dc:title,${currentTitle}`),
+      NewTagValue: Helpers.EncodeXml(`dc:title,${newTitle}`)
     }), DEVICE_CALL_TIMEOUT_MS, 'renameSonosPlaylist'));
-  invalidateContainerCache();
+  invalidateContainerCache('SQ:');
+  invalidatePlaylistsCache();
   return { ok: true };
 }
 
@@ -1828,8 +2025,8 @@ async function collectContainerTracks(roomName, containerId, cap = SONOS_PLAYLIS
     for (const it of res.items) {
       if (!it.browsable && it.uri) tracks.push(it);
     }
-    start += res.items.length;
-    if (res.items.length === 0 || start >= total || tracks.length >= cap) break;
+    start += res.returned;
+    if (res.returned === 0 || start >= total || tracks.length >= cap) break;
   }
   return { tracks: tracks.slice(0, cap), total };
 }
@@ -1852,6 +2049,20 @@ function getPlaylistJobs() {
 // track (the old way: one full playlist browse per song) is what makes
 // a 2,000-song add take a minute or two instead of stalling.
 async function appendTracksToSonosPlaylist(playlistId, tracks, label) {
+  try {
+    return await appendTracks(playlistId, tracks, label);
+  } catch (err) {
+    // A job left 'running' would block that playlist, and the live playlist
+    // updates, until the next restart.
+    const job = playlistJobs.get(playlistId);
+    if (job && job.state === 'running') {
+      job.state = 'failed';
+      setTimeout(() => { if (playlistJobs.get(playlistId) === job) playlistJobs.delete(playlistId); }, 10 * 60 * 1000);
+    }
+    throw err;
+  }
+}
+async function appendTracks(playlistId, tracks, label) {
   const device = anyDevice();
   if (!device) throw new Error('No Sonos device available');
   const bare = barePlaylistId(playlistId);
@@ -1927,11 +2138,17 @@ async function addContainerToPlaylist(roomName, playlistId, containerId, label) 
   return { background: true, total: tracks.length };
 }
 
-async function removeTrackFromPlaylist(playlistId, index) {
+// `uri`: the song the row showed. The row number alone removes a different
+// song when the list changed since it was drawn (another screen, a second tap).
+async function removeTrackFromPlaylist(playlistId, index, uri) {
   if (usingMock) return { removed: 1 };
   const device = anyDevice();
   if (!device) throw new Error('No Sonos device available');
+  // Rows of a saved playlist count from 0, those of findRow (and the queue) from 1.
+  if (uri) index = await findRow((start, count) => browseContainerPaged(null, `SQ:${barePlaylistId(playlistId)}`, start, count), Number(index) + 1, uri, 'playlist') - 1;
   const result = await device.removeFromPlaylist(barePlaylistId(playlistId), String(index));
+  // The library turns a refusal into all zeroes instead of an error.
+  if (!Number(result.QueueLengthChange) && !Number(result.NewUpdateID)) throw new Error('The speaker refused to remove that song');
   invalidateContainerCache(`SQ:${barePlaylistId(playlistId)}`);
   invalidateContainerCache('SQ:');
   invalidatePlaylistsCache();
@@ -1942,9 +2159,9 @@ async function removeTrackFromPlaylist(playlistId, index) {
 // playlist -- Sonos's own "save queue" feature.
 async function saveQueueAsPlaylist(roomName, title) {
   if (usingMock) return { id: 'SQ:mock-saved', title };
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) throw new Error(`Room not found: ${roomName}`);
-  const result = await device.avTransportService().SaveQueue({ InstanceID: 0, Title: title, ObjectID: '' });
+  const result = await device.avTransportService().SaveQueue({ InstanceID: 0, Title: Helpers.EncodeXml(title), ObjectID: '' });
   invalidateContainerCache('SQ:');
   invalidatePlaylistsCache();
   return { id: result.AssignedObjectID || null, title };
@@ -1954,14 +2171,26 @@ function getMusicLibraryCategories() {
   return MUSIC_LIBRARY_CATEGORIES.map((c) => ({ ...c, browsable: true }));
 }
 
-async function getCachedPlaylistTrackByUri(roomName, playlistId, uri) {
-  try {
-    const items = await getCachedContainerItems(roomName, playlistId);
-    return items.find((t) => t.uri === uri) || null;
-  } catch (err) {
-    debugLog.warn('sonos', `getCachedPlaylistTrackByUri: could not browse ${playlistId}: ${err.message}`);
-    return null;
-  }
+// What the panel itself queued for a room (see playPlaylistTrack): the
+// playlist's name plus every song in it, so "is this song from it?" has an
+// answer. The queue can be replaced from the Sonos app without the panel
+// being told, and the old playlist's name used to stay on screen.
+function trackKeys(t) {
+  const keys = [];
+  if (t.uri) keys.push(`u:${uriIdentity(t.uri).base}`);
+  if (t.title) keys.push(`t:${t.title}|${t.artist || ''}`.toLowerCase());
+  return keys;
+}
+function rememberQueued(ctx, track) {
+  if (!ctx) return;
+  const info = { title: track.title, artist: track.artist, album: track.album, albumArtUrl: track.albumArtUrl };
+  trackKeys(track).forEach((k) => ctx.tracks.set(k, info));
+}
+function playlistContextFor(roomName, track) {
+  const ctx = roomPlaylistContext.get(coordinatorNameFor(roomName));
+  if (!ctx || !track) return null;
+  const key = trackKeys(track).find((k) => ctx.tracks.has(k));
+  return key ? { ...ctx, track: ctx.tracks.get(key) } : null;
 }
 
 // Streams/radio (Favorites playing a station, internet radio, etc.) don't
@@ -1984,10 +2213,8 @@ async function getCachedPlaylistTrackByUri(roomName, playlistId, uri) {
 // unavailable -- a rare false negative (shuffle disabled on some
 // pre-existing queue playback we didn't initiate) is a much smaller
 // problem than the reported bug (shuffle wrongly enabled on a stream).
-function isShuffleAvailable(uri, roomName) {
-  if (roomPlaylistContext.has(roomName)) return true;
-  if (roomLocalQueueContext.has(roomName)) return true;
-  return !!(uri && uri.startsWith('x-rincon-queue:'));
+function isShuffleAvailable(uri, playlistContext) {
+  return !!playlistContext || !!(uri && uri.startsWith('x-rincon-queue:'));
 }
 
 // Sonos combines shuffle+repeat into one enum rather than two
@@ -2038,7 +2265,8 @@ function looksLikeJunkText(text) {
   const t = String(text || '').trim();
   if (!t) return false;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return true;      // http://..., x-sonosapi-stream://...
-  if (/^x-[a-z0-9-]+:/i.test(t)) return true;                // x-rincon-..., x-sonos-http:...
+  if (/^x-[a-z0-9-]+:\S/i.test(t)) return true;              // x-rincon-..., x-sonos-http:... (not 'X-Dream: Live')
+  if (/^ZPSTR_/.test(t)) return true;                        // ZPSTR_CONNECTING, ZPSTR_BUFFERING
   if (/(^|[?&])(sid|flags|sn)=\d+/i.test(t)) return true;    // service query strings
   if (/\s/.test(t)) return false;                            // real titles have spaces
   if (t.length > 60) return true;                            // one very long "word"
@@ -2054,6 +2282,10 @@ async function getNowPlaying(roomName) {
       }
     );
   }
+  if (searching) return null;
+  // Whatever a grouped room plays, its coordinator plays: the member itself
+  // reports an empty queue and a transport that follows another speaker.
+  roomName = coordinatorNameFor(roomName);
   const device = findDevice(roomName);
   if (!device) return null;
   try {
@@ -2162,13 +2394,15 @@ async function getNowPlaying(roomName) {
     let sourceService = null; // drives the last-resort artwork (the service icon)
     let stationArtUrl = null; // the favorite's own artwork, if it has any
     let lineInDeviceName = null;
-    const playlistContext = roomPlaylistContext.get(roomName);
+    const playlistContext = playlistContextFor(roomName, track);
     if (track.uri) {
       if (track.uri.startsWith('x-rincon-stream:')) {
         const uuid = track.uri.replace('x-rincon-stream:', '').split('?')[0].replace(/:\d+$/, '');
         const originRoom = await getRoomNameByUUID(uuid);
         sourceLine = originRoom ? `Line-In - ${originRoom}` : 'Line-In';
         if (originRoom) lineInDeviceName = await getLineInCurrentName(originRoom);
+      } else if (track.uri.startsWith('x-sonos-htastream:')) {
+        sourceLine = 'TV';
       } else if (playlistContext && playlistContext.local) {
         sourceLine = `Local Library - ${playlistContext.title}`;
       } else if (playlistContext) {
@@ -2202,28 +2436,12 @@ async function getNowPlaying(roomName) {
     // without it, so cross-referencing against the playlist's own
     // track list (which we already fetched to build the queue) recovers
     // the real title/artist/album/art.
-    if (playlistContext && !track.title && track.uri) {
-      const playlistTrack = await getCachedPlaylistTrackByUri(roomName, playlistContext.id, track.uri);
-      if (playlistTrack) {
-        track.title = playlistTrack.title;
-        track.artist = playlistTrack.artist;
-        track.album = playlistTrack.album;
-        track.albumArtURL = playlistTrack.albumArtUrl;
-      }
-    }
-
-    // Same empty-TrackMetaData behavior, for the Local Music Library's
-    // own queue playback: recover title/artist/album/art from what
-    // playTracksAsQueue remembers queueing, matched by track URI.
-    const localQueue = roomLocalQueueContext.get(roomName);
-    if (localQueue && track.uri && localQueue.has(track.uri)) {
-      const localTrack = localQueue.get(track.uri);
-      if (!track.title) track.title = localTrack.title || '';
-      if (!track.artist) track.artist = localTrack.artist || '';
-      if (!track.album) track.album = localTrack.album || '';
-      if (!track.albumArtURL) track.albumArtURL = localTrack.albumArtUrl || null;
-      if (!track.duration && localTrack.durationSeconds) track.duration = localTrack.durationSeconds;
-      if (!sourceLine) sourceLine = 'Network Music Library';
+    if (playlistContext && !track.title) {
+      const queued = playlistContext.track;
+      track.title = queued.title || '';
+      track.artist = queued.artist || '';
+      track.album = queued.album || '';
+      track.albumArtURL = queued.albumArtUrl;
     }
 
     // Positive queue confirmation for playback the panel didn't start
@@ -2234,7 +2452,7 @@ async function getNowPlaying(roomName) {
     // GetMediaInfo, and only on the paths where the cheap checks
     // already failed, so streams/radio still end up (correctly)
     // unavailable.
-    let shuffleAvailable = isShuffleAvailable(track.uri, roomName);
+    let shuffleAvailable = isShuffleAvailable(track.uri, playlistContext);
     if (!shuffleAvailable) {
       try {
         shuffleAvailable = await isPlayingFromQueue(coordinatorNameFor(roomName), { fromEvents: true });
@@ -2282,7 +2500,9 @@ async function getNowPlaying(roomName) {
           if (eventNextIsQueueNext && ev.next && ev.next.title) {
             nextItem = { title: ev.next.title, artist: ev.next.artist || '', uri: ev.fields['r:NextTrackURI'] || null };
           } else {
-            const { items } = await browseContainerPaged(coordName, 'Q:0', trackNo, 1);
+            // The same few rows the convert-ahead below asks for, so both
+            // cost one read; anything that changes the queue drops them.
+            const { items } = await getQueuePage(coordName, trackNo, PREWARM_AHEAD);
             nextItem = items && items[0];
           }
           if (nextItem && nextItem.title) {
@@ -2303,7 +2523,7 @@ async function getNowPlaying(roomName) {
       // artwork; the client falls back to the service icon after that.
       albumArtUrl: artProxy.repairSpeakerUrl(track.albumArtURL || stationArtUrl) || null,
       sourceService,
-      playing: state === 'playing',
+      playing: isPlayingState(state),
       position: track.position || 0,
       duration: track.duration || 0,
       playMode,
@@ -2340,6 +2560,7 @@ function invalidateNowPlaying(roomName) {
     mediaInfoShared.clear();
   } else {
     nowPlayingShared.delete(String(roomName).toLowerCase());
+    nowPlayingShared.delete(String(coordinatorNameFor(roomName)).toLowerCase());
     // Media info is per coordinator; a member's event can stand for it.
     mediaInfoShared.delete(String(roomName).toLowerCase());
     mediaInfoShared.delete(String(coordinatorNameFor(roomName)).toLowerCase());
@@ -2347,7 +2568,7 @@ function invalidateNowPlaying(roomName) {
 }
 
 function getNowPlayingShared(roomName) {
-  const key = String(roomName || '').toLowerCase();
+  const key = String(coordinatorNameFor(roomName) || '').toLowerCase();
   const cached = nowPlayingShared.get(key);
   if (cached && (cached.pending || Date.now() - cached.at < NOW_PLAYING_CACHE_MS)) return cached.promise;
   // asOf = when the lookup STARTED, so clients can drop a result that is
@@ -2379,7 +2600,7 @@ async function play(roomName) {
     mockState.nowPlaying[roomName].playing = true;
     return;
   }
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   await guarded(`play(${roomName})`, () => device.play());
 }
@@ -2390,13 +2611,14 @@ async function pause(roomName) {
     mockState.nowPlaying[roomName].playing = false;
     return;
   }
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   await guarded(`pause(${roomName})`, () => device.pause());
 }
 
 async function next(roomName) {
   if (usingMock) return;
+  roomName = coordinatorNameFor(roomName);
   const device = findDevice(roomName);
   if (!device) return;
   await guarded(`next(${roomName})`, () => device.next());
@@ -2431,6 +2653,7 @@ function skipPastIncompatibleInBackground(roomName, device, direction) {
 
 async function previous(roomName) {
   if (usingMock) return;
+  roomName = coordinatorNameFor(roomName);
   const device = findDevice(roomName);
   if (!device) return;
   await guarded(`previous(${roomName})`, () => device.previous());
@@ -2450,7 +2673,6 @@ async function setVolume(roomName, vol) {
   invalidateGroupVolume(roomName);
   await guarded(`setVolume(${roomName})`, () => device.setVolume(clamped));
   invalidateGroupVolume(roomName);
-  debugLog.info('sonos', `setVolume(${roomName}) -> ${clamped} (individual room, not group)`);
 }
 
 // Real mute (SetMute), not just setting volume to 0 -- preserves the
@@ -2466,7 +2688,7 @@ async function setMute(roomName, muted) {
 
 async function setGroupMute(roomName, muted) {
   if (usingMock) return;
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   invalidateGroupVolume(roomName);
   await guarded(`setGroupMute(${roomName})`, async () => {
@@ -2480,7 +2702,7 @@ async function setPlayMode(roomName, mode) {
     if (mockState.nowPlaying[roomName]) mockState.nowPlaying[roomName].playMode = mode;
     return;
   }
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   await guarded(`setPlayMode(${roomName}, ${mode})`, () => device.setPlayMode(mode));
 }
@@ -2498,13 +2720,14 @@ async function setShuffle(roomName, enabled) {
     }
     return;
   }
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
-  await guarded(`setShuffle(${roomName})`, async () => {
+  await onChain(`mode:${coordinatorNameFor(roomName)}`, () => guarded(`setShuffle(${roomName})`, async () => {
     const currentMode = await device.getPlayMode();
     const { repeat } = decomposePlayMode(currentMode);
     await device.setPlayMode(composePlayMode(enabled, repeat));
-  });
+  }));
+  invalidateQueue(roomName); // the speaker reorders its queue
 }
 
 // Repeat is the second axis of the same PlayMode string shuffle lives
@@ -2521,18 +2744,18 @@ async function setRepeat(roomName, mode) {
     }
     return;
   }
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
-  await guarded(`setRepeat(${roomName}, ${repeat})`, async () => {
+  await onChain(`mode:${coordinatorNameFor(roomName)}`, () => guarded(`setRepeat(${roomName}, ${repeat})`, async () => {
     const currentMode = await device.getPlayMode();
     const { shuffle } = decomposePlayMode(currentMode);
     await device.setPlayMode(composePlayMode(shuffle, repeat));
-  });
+  }));
 }
 
 async function setCrossfade(roomName, enabled) {
   if (usingMock) return;
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   await guarded(`setCrossfade(${roomName})`, () =>
     device.avTransportService().SetCrossfadeMode({ InstanceID: 0, CrossfadeMode: enabled ? '1' : '0' })
@@ -2544,7 +2767,7 @@ async function setCrossfade(roomName, enabled) {
 // ConfigureSleepTimer expects.
 async function setSleepTimer(roomName, minutes) {
   if (usingMock) return;
-  const device = findDevice(roomName);
+  const device = controlDevice(roomName);
   if (!device) return;
   const duration = minutes > 0 ? secondsToHms(minutes * 60) : '';
   await guarded(`setSleepTimer(${roomName})`, () => device.configureSleepTimer(duration));
@@ -2558,11 +2781,13 @@ async function getRoomSettings(roomName) {
   if (usingMock) return { bass: 0, treble: 0, loudness: true, crossfade: false };
   const device = findDevice(roomName);
   if (!device) return null;
+  // A failed read fails the request: shown as 0, the next nudge of a slider
+  // would have thrown away the room's real setting.
   const [bass, treble, loudness, crossfade] = await Promise.all([
-    device.renderingControlService().GetBass().catch(() => 0),
-    device.renderingControlService().GetTreble().catch(() => 0),
-    device.renderingControlService().GetLoudness().catch(() => true),
-    device.avTransportService().GetCrossfadeMode().then((r) => Boolean(Number(r.CrossfadeMode))).catch(() => false)
+    device.renderingControlService().GetBass(),
+    device.renderingControlService().GetTreble(),
+    device.renderingControlService().GetLoudness(),
+    (controlDevice(roomName) || device).avTransportService().GetCrossfadeMode().then((r) => Boolean(Number(r.CrossfadeMode)))
   ]);
   return { bass, treble, loudness: Boolean(loudness), crossfade };
 }
@@ -2624,6 +2849,19 @@ async function resolveGroupConflicts(targetRoomNames) {
   return membersToUngroup.filter((name) => !targets.has(name));
 }
 
+// Not the library's joinGroup(): that RETURNS an error object instead of
+// throwing when it can't find the room, which counted as "joined".
+async function groupTarget(coordinatorName) {
+  const uuid = findDevice(coordinatorName) && await getDeviceUUID(coordinatorName);
+  if (!uuid) throw new Error(`${coordinatorName} is not answering, so nothing can be grouped with it`);
+  return `x-rincon:${uuid}`;
+}
+async function joinRoom(memberName, target) {
+  const member = findDevice(memberName);
+  if (!member) throw new Error(`${memberName} not found`);
+  await withTimeout(member.setAVTransportURI({ uri: target, onlySetUri: true }), DEVICE_CALL_TIMEOUT_MS, `join(${memberName})`);
+}
+
 async function groupRooms(roomNames) {
   if (!roomNames || roomNames.length < 2) return { succeeded: [], failed: [], dissolved: [] };
   if (usingMock) {
@@ -2634,6 +2872,8 @@ async function groupRooms(roomNames) {
     });
     return { succeeded: members, failed: [], dissolved: [] };
   }
+  // Before anything is taken apart: without its lead room there is no group.
+  const target = await groupTarget(roomNames[0]);
   const dissolved = await resolveGroupConflicts(roomNames);
   // Deliberately grouping these rooms overrides any recent ungroup
   // intent for them -- otherwise re-grouping a room you just ungrouped
@@ -2653,11 +2893,7 @@ async function groupRooms(roomNames) {
   // part of the group next time, once it's back. Skipping it here is
   // purely for this one attempt, not a permanent removal.
   const results = await Promise.allSettled(
-    members.map((memberName) => {
-      const member = findDevice(memberName);
-      if (!member) return Promise.reject(new Error(`${memberName} not found`));
-      return guarded(`groupRooms(${memberName} -> ${coordinatorName})`, () => withTimeout(member.joinGroup(coordinatorName), DEVICE_CALL_TIMEOUT_MS, `joinGroup(${memberName})`));
-    })
+    members.map((memberName) => guarded(`groupRooms(${memberName} -> ${coordinatorName})`, () => joinRoom(memberName, target)))
   );
   const succeeded = [];
   const failed = [];
@@ -2688,6 +2924,8 @@ function patchCoordinatorOptimistically(roomNames, newCoordinatorName) {
     });
     return;
   }
+  topologySeq++;
+  invalidateGroupVolume(null);
   roomNames.forEach((name) => {
     lastCoordinatorMap[name] = newCoordinatorName;
     const existing = lastRoomsByName.get(name);
@@ -2700,6 +2938,7 @@ function patchCoordinatorOptimistically(roomNames, newCoordinatorName) {
 // patch (see patchCoordinatorOptimistically), not for anything that
 // needs genuinely fresh data.
 function getLastKnownRooms() {
+  if (searching) return [];
   if (usingMock) return [...mockState.rooms].sort((a, b) => a.name.localeCompare(b.name));
   return sanitizeRoomsForClient([...lastRoomsByName.values()].sort((a, b) => a.name.localeCompare(b.name)));
 }
@@ -2723,6 +2962,14 @@ async function setGroupMembers(anchorName, memberNames) {
     });
     return { added: [...desired], removed: [], failed: [] };
   }
+  const target = desired.size > 0 ? await groupTarget(anchorName) : null;
+  // The anchor follows another room right now: rooms can't join a follower.
+  if (desired.size > 0 && (lastCoordinatorMap[anchorName] || anchorName) !== anchorName) {
+    await ungroupRoom(anchorName);
+    patchCoordinatorOptimistically([anchorName], anchorName);
+  }
+  // Asked for by name, so an ungroup from a moment ago no longer counts.
+  [anchorName, ...desired].forEach(clearUngroupIntent);
   const current = new Set();
   Object.keys(lastCoordinatorMap).forEach((name) => {
     if (lastCoordinatorMap[name] === anchorName && name !== anchorName) current.add(name);
@@ -2730,18 +2977,10 @@ async function setGroupMembers(anchorName, memberNames) {
   const toRemove = [...current].filter((n) => !desired.has(n));
   const toAdd = [...desired].filter((n) => !current.has(n));
 
-  const removed = [];
-  for (const name of toRemove) {
-    await ungroupRoom(name); // never throws; unreachable rooms handled inside
-    removed.push(name);
-  }
+  await Promise.all(toRemove.map((name) => ungroupRoom(name))); // never throws; unreachable rooms handled inside
+  const removed = toRemove;
   const results = await Promise.allSettled(
-    toAdd.map((name) => {
-      const member = findDevice(name);
-      if (!member) return Promise.reject(new Error(`${name} not found`));
-      return guarded(`setGroupMembers(${name} -> ${anchorName})`, () =>
-        withTimeout(member.joinGroup(anchorName), DEVICE_CALL_TIMEOUT_MS, `joinGroup(${name})`));
-    })
+    toAdd.map((name) => guarded(`setGroupMembers(${name} -> ${anchorName})`, () => joinRoom(name, target)))
   );
   const added = [];
   const failed = [];
@@ -2803,26 +3042,36 @@ function toArray(v) {
 // regardless of whether that service happens to be linked to this
 // household.
 let serviceNameById = null;
+let serviceNamesLoading = null;
+let serviceNamesFailedAt = 0;
 
-async function loadServiceNameMap() {
-  if (serviceNameById) return serviceNameById;
-  serviceNameById = {};
-  const device = devicesByName.values().next().value;
-  if (!device) return serviceNameById;
-  try {
-    const musicServices = new Services.MusicServices(device.host, device.port);
-    const raw = await musicServices.ListAvailableServices({});
-    const parsed = await Helpers.ParseXml(raw.AvailableServiceDescriptorList);
-    const servicesNode = parsed && parsed.Services && parsed.Services.Service;
-    const list = toArray(servicesNode);
-    list.forEach((svc) => {
-      if (svc.Id && svc.Name) serviceNameById[svc.Id] = svc.Name;
-    });
-    debugLog.info('sonos', `Loaded ${Object.keys(serviceNameById).length} service ID->name mappings for favorite/track labeling`);
-  } catch (err) {
-    debugLog.warn('sonos', `Could not load service name map for labeling: ${err.message}`);
-  }
-  return serviceNameById;
+function loadServiceNameMap() {
+  if (serviceNameById) return Promise.resolve(serviceNameById);
+  if (serviceNamesLoading) return serviceNamesLoading;
+  const device = anyDevice();
+  // One failed load used to leave every label empty until a restart.
+  if (!device || Date.now() - serviceNamesFailedAt < 60 * 1000) return Promise.resolve({});
+  serviceNamesLoading = (async () => {
+    try {
+      const musicServices = new Services.MusicServices(device.host, device.port);
+      const raw = await musicServices.ListAvailableServices({});
+      const parsed = await Helpers.ParseXml(raw.AvailableServiceDescriptorList);
+      const map = {};
+      toArray(parsed && parsed.Services && parsed.Services.Service).forEach((svc) => {
+        if (svc.Id && svc.Name) map[svc.Id] = svc.Name;
+      });
+      serviceNameById = map;
+      debugLog.info('sonos', `Loaded ${Object.keys(map).length} service ID->name mappings for favorite/track labeling`);
+      return map;
+    } catch (err) {
+      serviceNamesFailedAt = Date.now();
+      debugLog.warn('sonos', `Could not load service name map for labeling: ${err.message}`);
+      return {};
+    } finally {
+      serviceNamesLoading = null;
+    }
+  })();
+  return serviceNamesLoading;
 }
 
 // Sonos embeds a station's unique token (e.g. "ST:95833435624461523") in
@@ -2924,31 +3173,38 @@ async function attachAccountInfo(items) {
   return enriched.map((item) => (item.sid ? { ...item, groupTitle: sidTitles.get(item.sid) } : item));
 }
 
-async function refreshFavoritesCache(roomName) {
-  if (favoritesCache.refreshing) return favoritesCache.items || [];
-  favoritesCache.refreshing = true;
-  try {
-    const items = await attachAccountInfo(await browseContainer(roomName, 'FV:2'));
-    const rawLabels = [...new Set(items.map((i) => i.serviceLabel).filter(Boolean))];
-    const labelLine = rawLabels.join(' | ') || '(none)';
-    if (labelLine !== lastFavoriteLabelsLogged) {
-      lastFavoriteLabelsLogged = labelLine;
-      debugLog.info('sonos', `Favorite service labels (raw from Sonos): ${labelLine}`);
+// One read at a time, shared by everyone who asks. A read belongs to the
+// cache object it was started for: replaced meanwhile (a favorite changed),
+// its answer is handed back but not kept.
+function refreshFavoritesCache(roomName) {
+  const cache = favoritesCache;
+  if (cache.refreshing) return cache.refreshing;
+  cache.refreshing = (async () => {
+    try {
+      const items = await attachAccountInfo(await browseContainer(roomName, 'FV:2'));
+      const rawLabels = [...new Set(items.map((i) => i.serviceLabel).filter(Boolean))];
+      const labelLine = rawLabels.join(' | ') || '(none)';
+      if (labelLine !== lastFavoriteLabelsLogged) {
+        lastFavoriteLabelsLogged = labelLine;
+        debugLog.info('sonos', `Favorite service labels (raw from Sonos): ${labelLine}`);
+      }
+      if (favoritesCache === cache) favoritesCache = { items, at: Date.now(), refreshing: false };
+      return items;
+    } catch (err) {
+      cache.refreshing = false;
+      debugLog.warn('sonos', `refreshFavoritesCache failed: ${err.message}`);
+      if (cache.items) return cache.items;
+      throw err; // nothing to show: an error, not "no favorites"
     }
-    favoritesCache = { items, at: Date.now(), refreshing: false };
-    return items;
-  } catch (err) {
-    favoritesCache.refreshing = false;
-    debugLog.warn('sonos', `refreshFavoritesCache failed: ${err.message}`);
-    return favoritesCache.items || [];
-  }
+  })();
+  return cache.refreshing;
 }
 
 async function getFavorites(roomName) {
   if (!favoritesCache.items) return refreshFavoritesCache(roomName);
-  const isStale = Date.now() - favoritesCache.at > FAVORITES_CACHE_MS;
-  if (isStale) refreshFavoritesCache(roomName); // serve stale, refresh quietly
-  return favoritesCache.items;
+  const { items, at } = favoritesCache;
+  if (Date.now() - at > FAVORITES_CACHE_MS) refreshFavoritesCache(roomName).catch(() => {}); // serve stale, refresh quietly
+  return items;
 }
 
 async function findStationNameFromFavorites(roomName, stationToken) {
@@ -3056,7 +3312,7 @@ async function logUnidentifiedSource(coord) {
   try {
     const device = findDevice(coord);
     if (!device) return;
-    const media = await device.avTransportService().GetMediaInfo();
+    const media = await getMediaInfoShared(coord, { fromEvents: true });
     const msg = `${coord} is playing but the panel can't tell which favorite/playlist it is (transport: ${String(media.CurrentURI || '').slice(0, 90)}; started from the panel: ${roomFavoriteContext.has(coord) ? 'favorite' : 'no'})`;
     if (unidentifiedLogged.get(coord) !== msg) {
       unidentifiedLogged.set(coord, msg);
@@ -3077,14 +3333,13 @@ async function getSourcesInUse(force) {
     seen.add(coord);
     const fav = await resolveRoomFavorite(coord);
     const rooms = [...lastRoomsByName.values()].filter((r) => (r.coordinator || r.name) === coord).map((r) => r.name);
-    if (!fav && !rooms.some((r) => roomPlaylistContext.has(r))) {
-      logUnidentifiedSource(coord);
-    }
     if (!fav) {
-      // Playing a Sonos playlist from the panel? (context is stored under
-      // whichever room name started it, so check every room in the group)
-      const ctx = rooms.map((r) => roomPlaylistContext.get(r)).find((c) => c && !c.local);
-      if (ctx) items.push({ playlistId: ctx.id, group: 'Playlists', rooms });
+      // Playing a Sonos playlist from the panel? Only while the song that is
+      // on is one of its songs.
+      const ev = eventTransportState(findDevice(coord));
+      const ctx = ev ? playlistContextFor(coord, { uri: ev.fields.CurrentTrackURI }) : roomPlaylistContext.get(coord);
+      if (!ctx) logUnidentifiedSource(coord);
+      else if (!ctx.local) items.push({ playlistId: ctx.id, group: 'Playlists', rooms });
       continue;
     }
     items.push({ uri: fav.uri, sid: fav.sid || null, sn: fav.sn, group: groupLabelFor(fav), rooms });
@@ -3155,24 +3410,25 @@ async function browseContainerPaged(roomName, containerId, start = 0, count = 20
   // the panel's own SQLite index, not from a speaker -- intercepted
   // here, at the shared chokepoint, so every existing consumer
   // (browsing UI paging, play-playlist-track's container queueing,
-  // getCachedContainerItems metadata recovery, add-to-playlist) works
+  // add-to-playlist) works
   // on local content with no further changes.
   if (typeof containerId === 'string' && containerId.startsWith('L:')) {
-    return localBrowse.browsePage(containerId, start, count);
+    const page = await localBrowse.browsePage(containerId, start, count);
+    return { returned: page.items.length, ...page };
   }
 
   if (usingMock) {
-    const items = mockState.browse[containerId] || [];
-    return { items, total: items.length };
+    const items = searching ? [] : (mockState.browse[containerId] || []);
+    return { items: start > 0 ? [] : items, total: items.length, returned: start > 0 ? 0 : items.length };
   }
   // Sonos Playlists are written through anyDevice() (create, add,
   // delete), and speakers take a while to share those changes with each
   // other -- reading them back from a different speaker could still show
   // a deleted playlist (why deleting sometimes took two tries) or an
   // empty new one. Read them from the same speaker they're written to.
-  const device = (typeof containerId === 'string' && containerId.startsWith('SQ:') && anyDevice())
-    || findDevice(roomName) || devicesByName.values().next().value;
-  if (!device) return { items: [], total: 0 };
+  const own = String(containerId).startsWith('Q:') ? findDevice(roomName) : null;
+  const device = own || anyDevice();
+  if (!device) return { items: [], total: 0, returned: 0 };
 
   return guarded(`browseContainer(${containerId})`, async () => {
     const serviceMap = await loadServiceNameMap();
@@ -3198,26 +3454,37 @@ async function browseContainerPaged(roomName, containerId, start = 0, count = 20
     // official-app-style "open the browsing UI" fallback exists for us
     // to replicate), so they're filtered out entirely rather than shown
     // as rows that do nothing when tapped.
-    const result = [...containers, ...leafItems].filter((it) => it.browsable || it.uri);
+    // `nth`: the row's own number (1-based), whatever is left out before it.
+    const result = [...containers, ...leafItems]
+      .map((it, i) => ({ ...it, nth: Number(start) + i + 1 }))
+      .filter((it) => it.browsable || it.uri);
     const total = parseInt(raw.TotalMatches, 10) || result.length;
+    // Rows the speaker sent, before leaving any out -- what the next page
+    // starts after.
+    const returned = rawContainers.length + rawItems.length;
 
     if (result.length === 0) {
       debugLog.warn('sonos', `browseContainer(${containerId}) returned 0 items -- either genuinely empty, or this ObjectID isn't valid for your system`);
-    } else if (!(containerId === 'Q:0' && count === 1)) {
-      // (single-item Q:0 peeks come from the now-playing "Up Next" poll
+    } else if (start === 0) {
+      // (Q:0 peeks further down come from the now-playing "Up Next" poll
       // every second or so -- logging them just drowns everything else)
       debugLog.info('sonos', `browseContainer(${containerId}) start=${start} -> ${result.length} of ${total} item(s)`);
     }
-    return { items: result, total };
+    return { items: result, total, returned };
   });
 }
 
-// Unchanged signature for every existing caller (Favorites, Playlists,
-// playlist track lists) -- they're all small enough that the first page
-// is the whole thing.
+// A whole (short) list. Speakers send about 100 rows a time whatever is
+// asked for, so longer favorites lists used to end there.
 async function browseContainer(roomName, containerId) {
-  const { items } = await browseContainerPaged(roomName, containerId, 0, 200);
-  return items;
+  const all = [];
+  for (let start = 0; start < 2000;) {
+    const { items, total, returned } = await browseContainerPaged(roomName, containerId, start, 200);
+    all.push(...items);
+    start += returned;
+    if (returned === 0 || start >= total) break;
+  }
+  return all;
 }
 
 // ---------------------------------------------------------------------
@@ -3269,7 +3536,7 @@ function prewarmQueueAhead(roomName, coordName, currentUri, trackNo) {
   const key = `${trackNo}|${currentUri}`;
   if (prewarmAheadKey.get(roomName) === key) return;
   prewarmAheadKey.set(roomName, key);
-  browseContainerPaged(coordName, 'Q:0', trackNo, PREWARM_AHEAD)
+  getQueuePage(coordName, trackNo, PREWARM_AHEAD)
     .then(({ items }) => { for (const it of items || []) if (it && it.uri) transcoder.prewarm(it.uri); })
     .catch((err) => {
       prewarmAheadKey.delete(roomName); // try again on the next poll
@@ -3283,11 +3550,12 @@ function prewarmQueueAhead(roomName, coordName, currentUri, trackNo) {
 // Fire-and-forget and throttled -- the UI polls this constantly.
 function guardQueueAhead(roomName, device, currentUri, trackNo, nextItem) {
   const now = Date.now();
-  if (now - (incompatibleSkipAt.get(roomName) || 0) < 4000) return;
+  if (now - (incompatibleSkipAt.get(roomName) || 0) < 4000 || backgroundSkipInFlight.has(roomName)) return;
   const curReason = localScanner.getIncompatibleReasonForUri(currentUri);
   const nextReason = nextItem && localScanner.getIncompatibleReasonForUri(nextItem.uri);
   if (!curReason && !nextReason) return;
   incompatibleSkipAt.set(roomName, now);
+  backgroundSkipInFlight.add(roomName);
   (async () => {
     if (curReason) {
       debugLog.warn('sonos', `${roomName}: current track is incompatible, skipping to next -- ${curReason} (${currentUri})`);
@@ -3295,20 +3563,62 @@ function guardQueueAhead(roomName, device, currentUri, trackNo, nextItem) {
       await skipPastIncompatible(roomName, device, 'next');
     } else {
       debugLog.warn('sonos', `${roomName}: next queued track "${nextItem.title || nextItem.uri}" is incompatible, removing it from the queue -- ${nextReason}`);
-      await device.avTransportService().RemoveTrackFromQueue({ InstanceID: 0, ObjectID: `Q:0/${trackNo + 1}`, UpdateID: 0 });
+      await removeQueueTrack(roomName, trackNo + 1, nextItem.uri);
     }
-  })().catch((err) => debugLog.warn('sonos', `${roomName}: incompatible-track guard failed: ${err.message}`));
+  })().catch((err) => debugLog.warn('sonos', `${roomName}: incompatible-track guard failed: ${err.message}`))
+    .finally(() => {
+      backgroundSkipInFlight.delete(roomName);
+      incompatibleSkipAt.set(roomName, Date.now());
+    });
 }
 
-// Taps on the same room are queued one after another: overlapping
-// flush/queue/play sequences (e.g. a second tap while a slow Pandora
-// container is still loading) trample each other and cause UPnP 701s.
-const playItemChains = new Map(); // room -> tail promise
-function playItem(roomName, uri, metadata) {
-  const prev = playItemChains.get(roomName) || Promise.resolve();
-  const run = prev.catch(() => {}).then(() => playItemNow(roomName, uri, metadata));
-  playItemChains.set(roomName, run.catch(() => {}));
+// Everything that changes a room's queue runs one after another, per group:
+// overlapping flush/add/play sequences (a second tap while the first is
+// still loading, an add while a playlist is filling) trample each other --
+// doubled songs, scattered order, UPnP 701s. Never call onChain for the same
+// key from inside a step on it: that step would wait for itself.
+const chains = new Map(); // key -> { tail, waiting }
+function onChain(key, fn) {
+  let chain = chains.get(key);
+  if (!chain) {
+    chain = { tail: Promise.resolve(), waiting: 0 };
+    chains.set(key, chain);
+  }
+  chain.waiting += 1;
+  const run = chain.tail.then(() => {
+    chain.waiting -= 1;
+    return fn(chain);
+  });
+  chain.tail = run.catch(() => {});
   return run;
+}
+
+// Starts something new in a room. The newest tap wins: a background fill
+// stops at once and starts still waiting their turn are skipped. The same
+// thing tapped again while it is still starting is the same start.
+const latestPlay = new Map(); // coordinator -> { what, promise }
+function startPlay(coordName, what, fn) {
+  const pending = latestPlay.get(coordName);
+  if (pending && pending.what === what) return pending.promise;
+  cancelQueueFill(coordName);
+  const entry = { what, promise: null };
+  latestPlay.set(coordName, entry);
+  entry.promise = onChain(coordName, async () => {
+    if (latestPlay.get(coordName) !== entry) return;
+    cancelQueueFill(coordName);
+    await fn();
+  }).finally(() => {
+    invalidateQueue(coordName);
+    if (latestPlay.get(coordName) === entry) latestPlay.delete(coordName);
+  });
+  return entry.promise;
+}
+
+async function playItem(roomName, uri, metadata) {
+  if (usingMock) return;
+  const coordName = coordinatorNameFor(roomName);
+  if (!findDevice(coordName)) throw new Error(`Room not found: ${roomName}`);
+  return startPlay(coordName, uri, () => playItemNow(coordName, uri, metadata));
 }
 
 // Point the transport at the speaker's own queue, without playing.
@@ -3422,13 +3732,9 @@ async function liveTransportState(device, label) {
 const SETTLED_IDLE_STATES = new Set(['paused', 'stopped', 'no_media']);
 
 async function playItemNow(roomName, uri, metadata) {
-  if (usingMock) return;
   const device = findDevice(roomName);
-  if (!device) return;
-  cancelQueueFill(roomName);
   roomPlaylistContext.delete(roomName);
-  roomLocalQueueContext.delete(roomName);
-  roomFavoriteContext.set(coordinatorNameFor(roomName), { uri, sid: (String(uri || '').match(/[?&]sid=(\d+)/) || [])[1] || null, at: Date.now() });
+  roomFavoriteContext.set(roomName, { uri, sid: (String(uri || '').match(/[?&]sid=(\d+)/) || [])[1] || null, at: Date.now() });
   debugLog.info('sonos', `playItem(${roomName}): ${metadata ? 'using item metadata' : 'no metadata available, falling back to bare URI'}`);
   await guarded(`playItem(${roomName})`, async () => {
     // Confirmed via real testing: calling setAVTransportURI right after
@@ -3529,228 +3835,296 @@ function buildTrackMetadata(track) {
   );
 }
 
-// Background queue fills, one per room. Anything else that rebuilds a
-// room's queue cancels the fill first, so a half-finished playlist can't
-// keep pouring songs into whatever was started next.
-const queueFillTokens = new Map(); // coordinator room -> token object
-function cancelQueueFill(roomName) {
-  const key = coordinatorNameFor(roomName);
-  const had = queueFillTokens.get(key);
-  if (had) had.cancelled = true;
-  queueFillTokens.delete(key);
-}
-
 // Most songs a tap queues around the chosen track. Sonos queues top out
 // at 40,000, and a smart "All Music" playlist would take far too long.
 const QUEUE_WINDOW = 5000;
 const QUEUE_FIRST_CHUNK = 15;
+const QUEUE_FILL_CHUNK = 25;
 
-async function fetchContainerRange(roomName, containerId, start, count) {
-  const out = [];
-  let total = 0;
-  for (let at = start; out.length < count;) {
-    const res = await browseContainerPaged(roomName, containerId, at, Math.min(200, count - out.length));
-    total = res.total || 0;
-    if (res.items.length === 0) break;
-    out.push(...res.items.filter((t) => !t.browsable && t.uri));
-    at += res.items.length;
-    if (at >= total) break;
+// Background queue fills. A fill is a list of parts, each a source of songs
+// plus where they go: `pos` (1-based, moves along with the songs added), or
+// null for the end of the queue. It adds a chunk at a time on the room's
+// chain and lets go early when someone is waiting, so an add, a removal or
+// another song never waits for thousands of songs -- and starting something
+// else cancels it.
+const queueFills = new Map(); // coordinator -> Set of fills
+function cancelQueueFill(roomName) {
+  const key = coordinatorNameFor(roomName);
+  (queueFills.get(key) || []).forEach((fill) => { fill.cancelled = true; });
+  queueFills.delete(key);
+}
+
+// Songs went into (or out of) the queue at `at`: fills placing songs further
+// down have to move along with theirs.
+function shiftFills(coordName, at, count, except) {
+  (queueFills.get(coordName) || []).forEach((fill) => fill.parts.forEach((part) => {
+    if (part === except || part.pos === null) return;
+    if (count > 0 ? at <= part.pos : at < part.pos) part.pos += count;
+  }));
+}
+
+function addToQueueAt(device, track, position, asNext = 0) {
+  // Local tracks that need converting start converting now (see appendToQueue).
+  transcoder.prewarm(track.uri);
+  return device.avTransportService().AddURIToQueue({
+    InstanceID: 0,
+    EnqueuedURI: Helpers.EncodeXml(track.uri),
+    // Without a title the speaker is left to look it up: a made-up
+    // "Unknown" would be shown instead.
+    EnqueuedURIMetaData: Helpers.EncodeXml(track.metadata || (track.title ? buildTrackMetadata(track) : '')),
+    DesiredFirstTrackNumberEnqueued: position,
+    EnqueueAsNext: asNext
+  });
+}
+
+function startFill(coordName, device, label, parts, ctx) {
+  const fill = { cancelled: false, parts, ctx };
+  if (!queueFills.has(coordName)) queueFills.set(coordName, new Set());
+  queueFills.get(coordName).add(fill);
+  runFill(coordName, device, label, fill)
+    .catch((err) => debugLog.warn('sonos', `Queue fill for ${coordName} ("${label}") stopped: ${err.message}`))
+    .finally(() => {
+      const fills = queueFills.get(coordName);
+      if (fills) {
+        fills.delete(fill);
+        if (fills.size === 0) queueFills.delete(coordName);
+      }
+      invalidateQueue(coordName);
+      if (queueChangedCallback && !fill.cancelled) queueChangedCallback(coordName);
+    });
+}
+
+async function runFill(coordName, device, label, fill) {
+  const t0 = Date.now();
+  let added = 0;
+  let refused = 0;
+  let refusedInARow = 0;
+  const addBatch = async (part, batch) => {
+    while (batch.length > 0 && !fill.cancelled) {
+      await onChain(coordName, async (chain) => {
+        while (batch.length > 0 && !fill.cancelled) {
+          const track = batch.shift();
+          try {
+            const at = part.pos;
+            await addToQueueAt(device, track, at === null ? 0 : at);
+            if (at !== null) {
+              part.pos += 1;
+              shiftFills(coordName, at, 1, part);
+            }
+            rememberQueued(fill.ctx, track);
+            added += 1;
+            refusedInARow = 0;
+          } catch (err) {
+            refused += 1;
+            refusedInARow += 1;
+            if (refused <= 5) debugLog.warn('sonos', `Queue fill for ${coordName}: Sonos refused "${track.title || track.uri}" -- ${err.message}`);
+            if (refusedInARow >= 25) throw new Error(`Sonos is refusing every song (${added} added)`);
+          }
+          if (chain.waiting > 0) return;
+        }
+      });
+    }
+  };
+  while (fill.parts.length > 0 && !fill.cancelled) {
+    const part = fill.parts[0];
+    let batch = [];
+    for await (const track of part.tracks) {
+      if (fill.cancelled) break;
+      if (skipIfIncompatible(`queue fill (${coordName})`, track)) continue;
+      batch.push(track);
+      if (batch.length >= QUEUE_FILL_CHUNK) {
+        await addBatch(part, batch);
+        batch = [];
+      }
+    }
+    await addBatch(part, batch);
+    fill.parts.shift();
   }
-  return { tracks: out, total };
+  debugLog.info('sonos', `Queue fill for ${coordName} ("${label}") ${fill.cancelled ? 'cancelled (something else was played)' : 'done'}: ${added} added${refused ? `, ${refused} refused` : ''} in ${Math.round((Date.now() - t0) / 1000)}s`);
+}
+
+// The songs in rows [start, end) of a container, read a page at a time as
+// they are asked for, with room for other requests in between. By row, not
+// by number of songs: search results mix in albums and artists, and counting
+// songs ran on past the end and queued some twice. `info.total` is filled in.
+async function* containerTracks(roomName, containerId, start, end, info = {}) {
+  for (let at = start; at < end;) {
+    // A short first page: the songs that start playing are in it.
+    const page = await browseContainerPaged(roomName, containerId, at, Math.min(at === start ? 50 : 200, end - at));
+    info.total = page.total || 0;
+    if (page.returned === 0) return;
+    for (const item of page.items) {
+      if (!item.browsable && item.uri) yield item;
+    }
+    at += page.returned;
+    if (at >= info.total) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function takeTracks(iterator, count, label) {
+  const out = [];
+  while (out.length < count) {
+    const { value, done } = await iterator.next();
+    if (done) break;
+    if (!skipIfIncompatible(label, value)) out.push(value);
+  }
+  return out;
+}
+async function* fromArray(list) { yield* list; }
+
+function shuffleInPlace(list) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+// A container's songs in random order. Anything in the panel's own index is
+// drawn from the whole list at once. A list on the speakers can only be read
+// in order, a page at a time: a long one starts with songs from a random
+// page, and the rest is read and shuffled while those play.
+async function* shuffledContainer(roomName, containerId) {
+  if (localBrowse.canShuffleWhole(containerId)) {
+    yield* shuffleInPlace(await localBrowse.shuffledTracks(containerId, QUEUE_WINDOW));
+    return;
+  }
+  const info = {};
+  const rows = containerTracks(roomName, containerId, 0, QUEUE_WINDOW, info);
+  const first = await rows.next();
+  if (first.done) return;
+  let early = [];
+  if (info.total > 200) {
+    const at = Math.floor(Math.random() * (info.total - 100));
+    for await (const t of containerTracks(roomName, containerId, at, at + 100)) early.push(t);
+    early = shuffleInPlace(early).slice(0, QUEUE_FIRST_CHUNK);
+    yield* early;
+  }
+  const rest = [first.value];
+  for await (const t of rows) rest.push(t);
+  const used = new Set(early.map((t) => t.uri));
+  yield* shuffleInPlace(rest.filter((t) => !used.has(t.uri)));
+}
+
+// The row a tapped song is on. `index` is where it was when the list was
+// drawn; when it isn't there (any more) the rows around it are searched,
+// then the list from the top.
+async function locateTrack(roomName, containerId, trackUri, index) {
+  const hasIndex = Number.isInteger(index) && index >= 0;
+  const find = async (start, count) => {
+    const page = await browseContainerPaged(roomName, containerId, start, count);
+    const i = page.items.findIndex((t) => t.uri === trackUri);
+    // Speaker lists number their rows; elsewhere counting is only right when
+    // nothing was left out.
+    if (i >= 0 && page.items[i].nth) return { page, row: page.items[i].nth - 1 - start };
+    return { page, row: page.items.length === page.returned ? i : -1 };
+  };
+  if (!trackUri) return hasIndex ? index : 0;
+  if (hasIndex) {
+    const { page } = await find(index, 1);
+    if (page.items[0] && page.items[0].uri === trackUri) return index;
+    const around = Math.max(0, index - 50);
+    for (let at = around; at < index + 100;) {
+      const near = await find(at, 100);
+      if (near.row >= 0) return at + near.row;
+      if (near.page.returned === 0) break;
+      at += near.page.returned;
+    }
+  }
+  // Every page of a Sonos Playlist; only the first of a local list, where
+  // the screen always sends the row.
+  const searchMax = String(containerId).startsWith('L:') ? 200 : QUEUE_WINDOW;
+  for (let at = 0; at < searchMax;) {
+    const { page, row } = await find(at, 200);
+    if (row >= 0) return at + row;
+    at += page.returned;
+    if (page.returned === 0 || at >= page.total) break;
+  }
+  // Better to say so than to replace the queue with another song.
+  if (hasIndex && index > 0) throw new Error('that song is no longer where it was in the list -- open the list again');
+  return 0;
 }
 
 // Plays `trackUri` from a playlist/album with the WHOLE container queued
-// around it, so next/previous work. Big containers used to fall back to
-// playing the one song alone (nothing to skip to). Now: queue the tapped
-// song plus a few after it, start playing, then fill in the rest -- the
-// songs after it, then the ones before -- in the background.
-// `index` is the song's position in the container (from the browse
-// page); without it only the first page is searched, as before.
-// `opts.shuffle`: the playlist's Shuffle button. The whole list (up to
-// QUEUE_WINDOW songs) is shuffled here and queued in that order, starting
-// from its first song, and shuffle is switched on afterwards so the
-// button in the play area shows it. Switching shuffle on before playing
-// didn't work: replacing the queue put the speaker back in order and
-// the playlist started at song 1. An artist or genre in the Local Library
-// browses to albums, not songs, so its songs are picked at random straight
-// from the index instead.
+// around it, so next/previous work: the tapped song plus a few after it are
+// queued and started, then the rest -- the songs after it, then the ones
+// before -- is read and added in the background.
+// `opts.shuffle`: the playlist's Shuffle button. The list is shuffled here
+// and queued in that order, starting from its first song, and shuffle is
+// switched on afterwards so the button in the play area shows it. Switching
+// shuffle on before playing didn't work: replacing the queue put the speaker
+// back in order and the playlist started at song 1.
 async function playPlaylistTrack(roomName, playlistContainerId, playlistTitle, trackUri, index, opts = {}) {
   if (usingMock) return;
-  // A whole artist or genre: always on the group's coordinator, like the
-  // queue-add path its Play button uses.
-  const mixed = opts.shuffle && localBrowse.canShuffleWhole(playlistContainerId);
-  if (mixed) roomName = coordinatorNameFor(roomName);
+  const coordName = coordinatorNameFor(roomName);
+  if (!findDevice(coordName)) throw new Error(`Room not found: ${roomName}`);
+  const what = [playlistContainerId, opts.shuffle ? 'shuffle' : `${trackUri}|${index}`].join('|');
+  return startPlay(coordName, what, () => playPlaylistTrackNow(coordName, playlistContainerId, playlistTitle, trackUri, index, opts));
+}
+
+async function playPlaylistTrackNow(roomName, containerId, playlistTitle, trackUri, index, opts) {
   const device = findDevice(roomName);
-  if (!device) return;
-  cancelQueueFill(roomName);
-  roomLocalQueueContext.delete(roomName);
-  roomFavoriteContext.delete(coordinatorNameFor(roomName));
-  const label = playlistTitle || playlistContainerId;
-  const token = { cancelled: false };
-  queueFillTokens.set(coordinatorNameFor(roomName), token);
+  const label = playlistTitle || containerId;
+  const who = `playPlaylistTrack(${roomName})`;
+  await guarded(who, async () => {
+    const at = opts.shuffle ? 0 : await locateTrack(roomName, containerId, trackUri, index);
+    const info = {};
+    const songs = opts.shuffle
+      ? shuffledContainer(roomName, containerId)
+      : containerTracks(roomName, containerId, at, at + QUEUE_WINDOW, info);
+    const head = await takeTracks(songs, QUEUE_FIRST_CHUNK, who);
+    if (head.length === 0) throw new Error(`nothing playable in "${label}"`);
 
-  let after = [];
-  let before = [];
-  await guarded(`playPlaylistTrack(${roomName})`, async () => {
-    let at = opts.shuffle ? 0 : (Number.isInteger(index) && index >= 0 ? index : -1);
-    let probe = opts.shuffle && !mixed ? await fetchContainerRange(roomName, playlistContainerId, 0, 1) : null;
-    if (!opts.shuffle) probe = at >= 0 ? await fetchContainerRange(roomName, playlistContainerId, at, 1) : null;
-    if (!opts.shuffle && (!probe || !probe.tracks[0] || (trackUri && probe.tracks[0].uri !== trackUri))) {
-      // No index, or the list moved since it was shown: look around where
-      // the song was, then from the top.
-      const wanted = at;
-      const around = Math.max(0, wanted - 100);
-      at = -1;
-      if (wanted > 0) {
-        const near = await fetchContainerRange(roomName, playlistContainerId, around, 200);
-        const i = near.tracks.findIndex((t) => t.uri === trackUri);
-        if (i >= 0) { at = around + i; probe = near; }
-      }
-      // Every page of a Sonos Playlist; only the first of a local list,
-      // where paging deep holds up the server.
-      const searchMax = String(playlistContainerId).startsWith('L:') ? 200 : QUEUE_WINDOW;
-      for (let from = 0; at < 0 && from < searchMax; from += 200) {
-        const page = await fetchContainerRange(roomName, playlistContainerId, from, 200);
-        const i = page.tracks.findIndex((t) => t.uri === trackUri);
-        if (i >= 0) at = from + i;
-        if (i >= 0 || from === 0) probe = page;
-        if (from + 200 >= page.total) break;
-      }
-      if (at < 0) {
-        // Better to say so than to replace the queue with another song.
-        if (wanted > 0) throw new Error('that song is no longer where it was in the list -- open the list again');
-        at = 0;
-      }
-    }
-    const total = probe ? probe.total || 0 : 0;
-    const fromHere = mixed
-      ? { tracks: await localBrowse.shuffledTracks(playlistContainerId, QUEUE_WINDOW) }
-      : await fetchContainerRange(roomName, playlistContainerId, at, Math.min(QUEUE_WINDOW, Math.max(1, total - at)));
-    after = fromHere.tracks.filter((t) => !skipIfIncompatible(`playPlaylistTrack(${roomName})`, t));
-    if (after.length === 0) throw new Error(`nothing playable in "${label}"`);
-    if (opts.shuffle) {
-      for (let i = after.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [after[i], after[j]] = [after[j], after[i]];
-      }
-    }
-    const startUri = after[0].uri;
-    const spare = QUEUE_WINDOW - after.length;
-    if (at > 0 && spare > 0) {
-      const startBefore = Math.max(0, at - spare);
-      before = (await fetchContainerRange(roomName, playlistContainerId, startBefore, at - startBefore)).tracks
-        .filter((t) => !skipIfIncompatible(`playPlaylistTrack(${roomName})`, t));
-    }
-
+    const ctx = { id: containerId, title: playlistTitle || 'Playlist', local: String(containerId).startsWith('L:'), tracks: new Map() };
+    roomFavoriteContext.delete(roomName);
+    roomPlaylistContext.delete(roomName);
     await device.flush();
-    const head = after.slice(0, QUEUE_FIRST_CHUNK);
-    let queued = 0;
+    let startUri = null;
     for (const track of head) {
       try {
         await appendToQueue(device, track.uri, track.metadata || buildTrackMetadata(track));
-        queued += 1;
+        rememberQueued(ctx, track);
+        if (!startUri) startUri = track.uri;
       } catch (err) {
-        debugLog.warn('sonos', `playPlaylistTrack(${roomName}): Sonos refused "${track.title}" (${track.uri}) -- skipping it: ${err.message}`);
+        debugLog.warn('sonos', `${who}: Sonos refused "${track.title}" (${track.uri}) -- skipping it: ${err.message}`);
       }
     }
-    if (queued === 0) throw new Error(`none of the first ${head.length} track(s) in "${label}" could be queued`);
+    if (!startUri) throw new Error(`none of the first ${head.length} track(s) in "${label}" could be queued`);
     await selectQueue(device);
     await device.selectTrack(await queuePositionForPlay(device, roomName, startUri, 1));
     await device.play();
+    roomPlaylistContext.set(roomName, ctx);
     if (opts.shuffle) {
       try {
         const { repeat } = decomposePlayMode(await device.getPlayMode());
         await device.setPlayMode(composePlayMode(true, repeat));
       } catch (err) {
-        debugLog.warn('sonos', `playPlaylistTrack(${roomName}): could not switch shuffle on: ${err.message}`);
+        debugLog.warn('sonos', `${who}: could not switch shuffle on: ${err.message}`);
       }
     }
-    roomPlaylistContext.set(roomName, {
-      id: playlistContainerId,
-      title: playlistTitle || 'Playlist',
-      local: String(playlistContainerId).startsWith('L:')
-    });
-  });
 
-  const rest = after.slice(QUEUE_FIRST_CHUNK);
-  if (rest.length === 0 && before.length === 0) {
-    if (queueFillTokens.get(coordinatorNameFor(roomName)) === token) queueFillTokens.delete(coordinatorNameFor(roomName));
-    return;
-  }
-  debugLog.info('sonos', `Queue for ${roomName}: playing "${label}" -- adding ${rest.length + before.length} more song(s) in the background`);
-  fillQueueInBackground(device, roomName, label, rest, before, token).catch((err) => {
-    debugLog.warn('sonos', `Queue fill for ${roomName} ("${label}") stopped: ${err.message}`);
+    const parts = [{ tracks: songs, pos: null }];
+    // The songs before the tapped one go in front of it, in order, as far as
+    // the window reaches.
+    const spare = opts.shuffle ? 0 : QUEUE_WINDOW - Math.max(0, Math.min(info.total - at, QUEUE_WINDOW));
+    if (at > 0 && spare > 0) parts.push({ tracks: containerTracks(roomName, containerId, Math.max(0, at - spare), at), pos: 1 });
+    startFill(roomName, device, label, parts, ctx);
   });
 }
 
-async function fillQueueInBackground(device, roomName, label, rest, before, token) {
-  const t0 = Date.now();
-  const total = rest.length + before.length;
-  let added = 0;
-  let refused = 0;
-  const step = async (track, position) => {
-    if (token.cancelled) return false;
-    try {
-      transcoder.prewarm(track.uri);
-      await device.avTransportService().AddURIToQueue({
-        InstanceID: 0,
-        EnqueuedURI: Helpers.EncodeXml(track.uri),
-        EnqueuedURIMetaData: Helpers.EncodeXml(track.metadata || buildTrackMetadata(track)),
-        DesiredFirstTrackNumberEnqueued: position,
-        EnqueueAsNext: 0
-      });
-      added += 1;
-    } catch (err) {
-      refused += 1;
-      if (refused <= 5) debugLog.warn('sonos', `Queue fill for ${roomName}: Sonos refused "${track.title || track.uri}" -- ${err.message}`);
-      if (refused >= 25 && added === 0) throw new Error('Sonos is refusing every song');
-    }
-    if ((added + refused) % 250 === 0) {
-      debugLog.info('sonos', `Queue fill for ${roomName} ("${label}"): ${added + refused} of ${total}`);
-    }
-    return true;
-  };
-  for (const track of rest) {
-    if (!(await step(track, 0))) break;
-  }
-  // The songs before the tapped one go in front of it, in order.
-  for (let i = 0; i < before.length; i++) {
-    if (!(await step(before[i], i + 1))) break;
-  }
-  invalidateContainerCache('Q:0');
-  if (queueFillTokens.get(coordinatorNameFor(roomName)) === token) queueFillTokens.delete(coordinatorNameFor(roomName));
-  debugLog.info('sonos', `Queue fill for ${roomName} ("${label}") ${token.cancelled ? 'cancelled (something else was played)' : 'done'}: ${added} added${refused ? `, ${refused} refused` : ''} in ${Math.round((Date.now() - t0) / 1000)}s`);
-}
-
-// Like buildTrackMetadata above, but for tracks streamed from the
-// panel's OWN Local Music Library (plain http:// URIs served by our
-// /stream/ route) rather than a Sonos service. The one addition is the
-// <res protocolInfo=...> element: service URIs (x-sonos-http) carry
-// their format info out-of-band, but for a plain HTTP URL from an
-// unknown server, protocolInfo is how the speaker is told what codec
-// to expect -- belt-and-suspenders alongside the Content-Type header
-// the /stream/ route also sends.
-function buildLocalTrackMetadata(track) {
-  // Shared with the local-library browse layer, which pre-attaches the
-  // same DIDL to every track item it serves.
-  return localLibrary.buildTrackDidl(track);
-}
-
-// Queue an arbitrary list of tracks (each {uri, title, artist, album,
-// albumArtUrl, mime}) and start playing from the first one. Same
-// verified flush -> queue -> selectQueue -> play sequence as
-// playPlaylistTrack -- sequential queue() calls on purpose, same
-// UpdateID-ordering reason as everywhere else. Currently the Local
-// Music Library test harness's playback path; becomes the real local-
-// library playback primitive in later phases. Throws on an unknown
-// room (unlike playItem's silent return) because its caller is an API
-// endpoint where a clear 500 beats silently doing nothing.
 // ---------------- Queue management (v0.7.0) ----------------
 // All queue operations target the room's GROUP COORDINATOR -- the
 // queue lives there; members are slaved. lastCoordinatorMap is kept
 // current by the topology listener.
+//
+// A room taken out of its group moments ago, or whose lead speaker doesn't
+// answer, stands on its own.
 function coordinatorNameFor(roomName) {
-  return lastCoordinatorMap[roomName] || roomName;
+  const lead = lastCoordinatorMap[roomName];
+  if (!lead || lead === roomName || hasActiveUngroupIntent(roomName)) return roomName;
+  const device = findDevice(lead);
+  return device && lastReachable.get(device) !== false ? lead : roomName;
 }
 
 let queueChangedCallback = null;
@@ -3765,6 +4139,24 @@ function setLibraryChangedCallback(cb) { libraryChangedCallback = cb; }
 // app invalidate the panel's caches the moment they change instead of
 // waiting out a TTL. Queue changes additionally arrive per-device via
 // the Queue service event attached in attachDeviceEventListeners.
+// Adding a hundred songs to a playlist is a hundred events, and reading the
+// playlists again looks into every one of them. So once, when it's quiet.
+let playlistsReloadTimer = null;
+let playlistsReloading = false;
+function schedulePlaylistsReload() {
+  clearTimeout(playlistsReloadTimer);
+  playlistsReloadTimer = setTimeout(() => {
+    if (stopping) return;
+    const adding = [...playlistJobs.values()].some((j) => j.state === 'running');
+    if (adding || playlistsReloading) { schedulePlaylistsReload(); return; }
+    playlistsReloading = true;
+    refreshPlaylistsCache(anyRoom())
+      .then(() => libraryChangedCallback && libraryChangedCallback({ playlists: true }))
+      .catch(() => {})
+      .finally(() => { playlistsReloading = false; });
+  }, 1500);
+  if (playlistsReloadTimer.unref) playlistsReloadTimer.unref();
+}
 let cdListenerAttached = false;
 let lastCdFavoritesId = null;
 let lastCdPlaylistsId = null;
@@ -3780,19 +4172,31 @@ function attachContentDirectoryListener() {
           for (const k of Object.keys(el)) flat[k] = el[k];
         }
       }
-      if (flat.FavoritesUpdateID && flat.FavoritesUpdateID !== lastCdFavoritesId) {
-        lastCdFavoritesId = flat.FavoritesUpdateID;
-        invalidateContainerCache('FV:2');
-        if (libraryChangedCallback) libraryChangedCallback({ favorites: true });
+      // The first event after a (re)subscribe only tells the current
+      // numbers. After a change, the list is read again before the screens
+      // are told, or they would be given the old one once more.
+      const changed = (id, last) => id && last !== null && id !== last;
+      if (changed(flat.FavoritesUpdateID, lastCdFavoritesId)) {
+        favoritesCache = { items: favoritesCache.items, at: 0, refreshing: false };
+        refreshFavoritesCache(anyRoom())
+          .then(() => libraryChangedCallback && libraryChangedCallback({ favorites: true })).catch(() => {});
       }
-      if (flat.SavedQueuesUpdateID && flat.SavedQueuesUpdateID !== lastCdPlaylistsId) {
-        lastCdPlaylistsId = flat.SavedQueuesUpdateID;
+      if (changed(flat.SavedQueuesUpdateID, lastCdPlaylistsId)) {
         invalidateContainerCache('SQ:');
-        if (libraryChangedCallback) libraryChangedCallback({ playlists: true });
+        invalidatePlaylistsCache();
+        schedulePlaylistsReload();
       }
+      lastCdFavoritesId = flat.FavoritesUpdateID || lastCdFavoritesId;
+      lastCdPlaylistsId = flat.SavedQueuesUpdateID || lastCdPlaylistsId;
       if (typeof flat.ContainerUpdateIDs === 'string' && flat.ContainerUpdateIDs.includes('Q:0')) {
-        invalidateContainerCache('Q:0');
-        if (queueChangedCallback) queueChangedCallback(null);
+        // The queue of the speaker that carries the household subscriptions.
+        const first = (Listener._deviceSubscriptions || [])[0];
+        const entry = first && [...devicesByName.entries()].find(([, d]) => d === first.device);
+        const room = entry && displayNameByKey.get(entry[0]);
+        if (room) {
+          invalidateQueue(room);
+          if (queueChangedCallback && coordinatorNameFor(room) === room) queueChangedCallback(room);
+        }
       }
     } catch (err) {
       debugLog.warn('sonos', `ContentDirectory event error: ${err.message}`);
@@ -3847,6 +4251,31 @@ function getMediaInfoShared(coordName, { fromEvents = false } = {}) {
   return entry.promise;
 }
 
+// A room's queue, kept until something changes it: the panel's own edits and
+// the speaker's queue event both drop it. The time limit covers a missed event.
+const QUEUE_CACHE_MS = 30 * 1000;
+const queuePages = new Map(); // coordinator -> Map("start|count" -> { at, promise })
+function invalidateQueue(roomName) {
+  invalidateContainerCache('Q:0');
+  queuePages.delete(roomName);
+  queuePages.delete(coordinatorNameFor(roomName));
+}
+function getQueuePage(coordName, start, count) {
+  let pages = queuePages.get(coordName);
+  if (!pages) {
+    pages = new Map();
+    queuePages.set(coordName, pages);
+  }
+  const key = `${start}|${count}`;
+  const cached = pages.get(key);
+  if (cached && Date.now() - cached.at < QUEUE_CACHE_MS) return cached.promise;
+  if (pages.size >= 60) pages.clear();
+  const entry = { at: Date.now(), promise: browseContainerPaged(coordName, 'Q:0', start, count) };
+  pages.set(key, entry);
+  entry.promise.catch(() => { if (pages.get(key) === entry) pages.delete(key); });
+  return entry.promise;
+}
+
 async function getQueue(roomName, start = 0) {
   if (usingMock) {
     const items = [
@@ -3859,24 +4288,24 @@ async function getQueue(roomName, start = 0) {
   const coordName = coordinatorNameFor(roomName);
   const device = findDevice(coordName);
   if (!device) throw new Error(`Room not found: ${roomName}`);
-  const { items, total } = await browseContainerPaged(coordName, 'Q:0', start, 200);
-  let currentTrackNo = 0;
-  let playingFromQueue = false;
-  try {
-    const pos = await device.avTransportService().GetPositionInfo();
-    currentTrackNo = parseInt(pos.Track, 10) || 0;
-  } catch (err) { /* stopped/unreachable -- fine */ }
-  try {
-    playingFromQueue = await isPlayingFromQueue(coordName);
-  } catch (err) {
-    debugLog.warn('sonos', `getQueue(${roomName}): queue-mode check failed: ${err.message}`);
-  }
-  let playMode = 'NORMAL';
-  try {
-    playMode = (await device.avTransportService().GetTransportSettings()).PlayMode || 'NORMAL';
-  } catch (err) { /* stopped/unreachable -- fine */ }
+  const svc = device.avTransportService();
+  const quiet = (promise) => withTimeout(promise, DEVICE_CALL_TIMEOUT_MS, `getQueue(${coordName})`).catch((err) => {
+    debugLog.warn('sonos', `getQueue(${roomName}): ${err.message}`);
+    return null;
+  });
+  const [page, pos, playingFromQueue, settings] = await Promise.all([
+    getQueuePage(coordName, start, 200),
+    quiet(svc.GetPositionInfo()),
+    quiet(isPlayingFromQueue(coordName)),
+    quiet(svc.GetTransportSettings())
+  ]);
+  const { items, total, returned } = page;
+  // On radio or Line-In the speaker says "track 1" too, which isn't the
+  // queue's first song.
+  const currentTrackNo = playingFromQueue && pos ? parseInt(pos.Track, 10) || 0 : 0;
+  const playMode = (settings && settings.PlayMode) || 'NORMAL';
   return {
-    items, total, start, currentTrackNo, playingFromQueue,
+    items, total, start, next: start + returned, currentTrackNo, playingFromQueue: !!playingFromQueue,
     shuffleOn: String(playMode).startsWith('SHUFFLE'),
     coordinator: coordName
   };
@@ -3891,200 +4320,172 @@ async function getQueue(roomName, start = 0) {
 // same insert, then jump to the first inserted track -- the rest of the
 // queue survives, which is the whole point versus the replace-the-world
 // play paths.
+// The first songs go in (and start, for "play now") before the answer; the
+// rest of a longer list follows in the background.
 async function addTracksToQueue(roomName, tracks, mode) {
-  if (usingMock) return { queued: (tracks || []).length, mode };
-  const coordName = coordinatorNameFor(roomName);
-  const device = findDevice(coordName);
-  if (!device) throw new Error(`Room not found: ${roomName}`);
-  const list = (tracks || []).filter((t) => t && t.uri).slice(0, 500);
-  if (list.length === 0) return { queued: 0, mode };
-  return guarded(`addTracksToQueue(${roomName}, ${mode}, ${list.length})`, async () => {
-    let playingFromQueue = false;
-    let base = 0;
-    if (mode === 'next' || mode === 'now') {
-      try {
-        playingFromQueue = await isPlayingFromQueue(coordName);
-      } catch (err) {
-        debugLog.warn('sonos', `addTracksToQueue(${roomName}): queue-mode check failed: ${err.message}`);
-      }
-      if (playingFromQueue) {
-        try {
-          base = parseInt((await device.avTransportService().GetPositionInfo()).Track, 10) || 0;
-        } catch (err) { /* fine */ }
-      }
-    }
-    let firstEnqueued = null;
-    for (let i = 0; i < list.length; i++) {
-      const t = list[i];
-      const desired = (mode === 'end' || base === 0) ? 0 : base + 1 + i;
-      transcoder.prewarm(t.uri);
-      const res = await device.avTransportService().AddURIToQueue({
-        InstanceID: 0,
-        EnqueuedURI: Helpers.EncodeXml(t.uri),
-        EnqueuedURIMetaData: Helpers.EncodeXml(t.metadata || ''),
-        DesiredFirstTrackNumberEnqueued: desired,
-        EnqueueAsNext: desired === 0 ? 0 : 1
-      });
-      if (firstEnqueued === null) firstEnqueued = parseInt(res.FirstTrackNumberEnqueued, 10) || null;
-    }
-    if (mode === 'now' && firstEnqueued) {
-      if (!playingFromQueue) await selectQueue(device);
-      await device.selectTrack(firstEnqueued);
-      await device.play();
-    }
-    invalidateContainerCache('Q:0');
-    return { queued: list.length, mode, firstTrackNo: firstEnqueued };
-  });
+  const list = (tracks || []).filter((t) => t && t.uri);
+  if (usingMock) return { queued: list.length, mode };
+  return addToQueue(roomName, fromArray(list), mode, { total: list.length }, 'the selected songs');
 }
 
 // Whole album / container -> queue. Browses through the SAME pipeline
 // as everything else (so L: local containers work identically to SQ:
-// playlists and A: library albums), capped at 500 tracks per action.
+// playlists and A: library albums), up to QUEUE_WINDOW tracks per action.
 async function addContainerToQueue(roomName, containerId, mode) {
   if (usingMock) return { queued: 3, mode };
   // Artist and genre containers browse to ALBUM items (browsable, no
   // uris) -- flatten them to their all-tracks twins so queueing an
   // artist or genre actually queues music.
-  if (localBrowse.flattenContainerId) containerId = localBrowse.flattenContainerId(containerId);
-  const tracks = [];
-  let startIdx = 0;
-  for (;;) {
-    const { items, total } = await browseContainerPaged(roomName, containerId, startIdx, 200);
-    for (const it of items) {
-      if (it.uri) tracks.push({ uri: it.uri, metadata: it.metadata });
-    }
-    startIdx += 200;
-    if (startIdx >= total || items.length === 0 || tracks.length >= 500) break;
-  }
-  return addTracksToQueue(roomName, tracks, mode);
+  containerId = localBrowse.flattenContainerId(containerId);
+  const info = {};
+  return addToQueue(roomName, containerTracks(roomName, containerId, 0, QUEUE_WINDOW, info), mode, info, containerId);
 }
 
-async function removeQueueTrack(roomName, trackNo) {
-  if (usingMock) return;
-  const device = findDevice(coordinatorNameFor(roomName));
+async function addToQueue(roomName, songs, mode, info, label) {
+  const coordName = coordinatorNameFor(roomName);
+  const device = findDevice(coordName);
   if (!device) throw new Error(`Room not found: ${roomName}`);
-  await guarded(`removeQueueTrack(${roomName}, ${trackNo})`, async () => {
-    await device.removeTracksFromQueue(trackNo, 1);
-    invalidateContainerCache('Q:0');
+  const who = `addToQueue(${coordName}, ${mode})`;
+  return onChain(coordName, () => guarded(who, async () => {
+    const head = await takeTracks(songs, QUEUE_FIRST_CHUNK, who);
+    if (head.length === 0) throw new Error('there is nothing playable in it');
+    const answer = (queued, background) => ({
+      mode, background,
+      queued: background ? Math.min(info.total, QUEUE_WINDOW) : queued,
+      total: info.total,
+      capped: info.total > QUEUE_WINDOW
+    });
+    // A playlist is still being added at the end: this goes after it.
+    const filling = mode === 'end' && [...(queueFills.get(coordName) || [])].find((f) => f.parts.some((p) => p.pos === null));
+    if (filling) {
+      const last = filling.parts.map((p) => p.pos).lastIndexOf(null);
+      const both = (async function* () { yield* head; yield* songs; })();
+      filling.parts.splice(last + 1, 0, { tracks: both, pos: null });
+      return answer(head.length, true);
+    }
+
+    let playingFromQueue = false;
+    let base = 0;
+    if (mode === 'next' || mode === 'now') {
+      try {
+        playingFromQueue = await isPlayingFromQueue(coordName);
+        if (playingFromQueue) base = parseInt((await device.avTransportService().GetPositionInfo()).Track, 10) || 0;
+      } catch (err) {
+        debugLog.warn('sonos', `${who}: could not read the current position: ${err.message}`);
+      }
+    }
+    let position = base > 0 ? base + 1 : 0;
+    let firstEnqueued = null;
+    let queued = 0;
+    let lastErr = null;
+    for (const track of head) {
+      try {
+        const res = await addToQueueAt(device, track, position, position > 0 ? 1 : 0);
+        if (firstEnqueued === null) firstEnqueued = parseInt(res.FirstTrackNumberEnqueued, 10) || null;
+        queued += 1;
+        if (position > 0) {
+          shiftFills(coordName, position, 1);
+          position += 1;
+        }
+      } catch (err) {
+        lastErr = err;
+        debugLog.warn('sonos', `${who}: Sonos refused "${track.title || track.uri}": ${err.message}`);
+      }
+    }
+    invalidateQueue(coordName);
+    if (queued === 0) throw lastErr;
+    if (mode === 'now' && firstEnqueued) {
+      roomFavoriteContext.delete(coordName);
+      if (!playingFromQueue) await selectQueue(device);
+      await device.selectTrack(firstEnqueued);
+      await device.play();
+    }
+    const more = head.length === QUEUE_FIRST_CHUNK && info.total > head.length;
+    if (more) startFill(coordName, device, label, [{ tracks: songs, pos: position > 0 ? position : null }], null);
+    return answer(queued, more);
+  }));
+}
+
+// Finds the row (1-based) that shows `uri`, starting from where the screen
+// had it. The list may have changed since it was drawn -- another screen, a
+// fill still running, or a quick second tap.
+async function findRow(readPage, rowNo, uri, what) {
+  const from = Math.max(0, rowNo - 51);
+  let best = null;
+  for (let start = from; start < rowNo + 50;) {
+    const { items, returned } = await readPage(start, 100);
+    items.forEach((it, i) => {
+      const row = it.nth || start + i + 1;
+      if (it.uri === uri && (best === null || Math.abs(row - rowNo) < Math.abs(best - rowNo))) best = row;
+    });
+    if (returned === 0) break;
+    start += returned;
+  }
+  if (best === null) throw new Error(`that song has moved or is gone -- the ${what} changed`);
+  return best;
+}
+
+// One edit of the queue, on the group's chain, at the row that shows `uri`.
+async function editQueue(roomName, label, trackNo, uri, fn) {
+  if (usingMock) return;
+  const coordName = coordinatorNameFor(roomName);
+  const device = findDevice(coordName);
+  if (!device) throw new Error(`Room not found: ${roomName}`);
+  await onChain(coordName, () => guarded(`${label}(${coordName}, ${trackNo})`, async () => {
+    const row = uri
+      ? await findRow((start, count) => browseContainerPaged(coordName, 'Q:0', start, count), trackNo, uri, 'queue')
+      : trackNo;
+    await fn(device, row, coordName);
+  })).finally(() => invalidateQueue(coordName));
+}
+
+async function removeQueueTrack(roomName, trackNo, uri) {
+  await editQueue(roomName, 'removeQueueTrack', trackNo, uri, async (device, row, coordName) => {
+    await device.removeTracksFromQueue(row, 1);
+    shiftFills(coordName, row, -1);
   });
 }
 
-async function moveQueueTrack(roomName, from, insertBefore) {
-  if (usingMock) return;
-  const device = findDevice(coordinatorNameFor(roomName));
-  if (!device) throw new Error(`Room not found: ${roomName}`);
-  await guarded(`moveQueueTrack(${roomName}, ${from} -> ${insertBefore})`, async () => {
+async function moveQueueTrack(roomName, from, insertBefore, uri) {
+  await editQueue(roomName, 'moveQueueTrack', from, uri, async (device, row, coordName) => {
+    const before = insertBefore + (row - from);
     await device.avTransportService().ReorderTracksInQueue({
       InstanceID: 0,
-      StartingIndex: from,
+      StartingIndex: row,
       NumberOfTracks: 1,
-      InsertBefore: insertBefore,
+      InsertBefore: before,
       UpdateID: 0
     });
-    invalidateContainerCache('Q:0');
+    shiftFills(coordName, row, -1);
+    shiftFills(coordName, before > row ? before - 1 : before, 1);
   });
 }
 
 async function clearQueue(roomName) {
   if (usingMock) return;
-  const device = findDevice(coordinatorNameFor(roomName));
-  if (!device) throw new Error(`Room not found: ${roomName}`);
   cancelQueueFill(roomName);
-  await guarded(`clearQueue(${roomName})`, async () => {
+  await editQueue(roomName, 'clearQueue', 0, null, async (device, row, coordName) => {
+    cancelQueueFill(coordName);
     await device.flush();
-    invalidateContainerCache('Q:0');
+    roomPlaylistContext.delete(coordName);
   });
 }
 
-async function jumpToQueueTrack(roomName, trackNo) {
-  if (usingMock) return;
-  const coordName = coordinatorNameFor(roomName);
-  const device = findDevice(coordName);
-  if (!device) throw new Error(`Room not found: ${roomName}`);
-  await guarded(`jumpToQueueTrack(${roomName}, ${trackNo})`, async () => {
+async function jumpToQueueTrack(roomName, trackNo, uri) {
+  await editQueue(roomName, 'jumpToQueueTrack', trackNo, uri, async (device, row, coordName) => {
     let playingFromQueue = false;
     try {
       playingFromQueue = await isPlayingFromQueue(coordName);
     } catch (err) {
-      debugLog.warn('sonos', `jumpToQueueTrack(${roomName}): queue-mode check failed: ${err.message}`);
+      debugLog.warn('sonos', `jumpToQueueTrack(${coordName}): queue-mode check failed: ${err.message}`);
     }
-    if (!playingFromQueue) await selectQueue(device);
-    await device.selectTrack(trackNo);
+    if (!playingFromQueue) {
+      roomFavoriteContext.delete(coordName);
+      await selectQueue(device);
+    }
+    await device.selectTrack(row);
     await device.play();
   });
-}
-
-async function playTracksAsQueue(roomName, tracks) {
-  if (usingMock) return;
-  const device = findDevice(roomName);
-  if (!device) throw new Error(`Room not found: ${roomName}`);
-  cancelQueueFill(roomName);
-  roomPlaylistContext.delete(roomName);
-  roomFavoriteContext.delete(coordinatorNameFor(roomName));
-  await guarded(`playTracksAsQueue(${roomName})`, async () => {
-    await device.flush();
-    let queued = 0;
-    for (const track of tracks) {
-      if (skipIfIncompatible(`playTracksAsQueue(${roomName})`, track)) continue;
-      try {
-        await appendToQueue(device, track.uri, buildLocalTrackMetadata(track));
-        queued += 1;
-      } catch (err) {
-        debugLog.warn('sonos', `playTracksAsQueue(${roomName}): Sonos refused "${track.title || track.uri}" (${track.uri}) -- skipping it: ${err.message}`);
-      }
-    }
-    if (queued === 0) throw new Error(`none of the ${tracks.length} track(s) could be queued`);
-    if (queued < tracks.length) {
-      debugLog.warn('sonos', `playTracksAsQueue(${roomName}): queued ${queued} of ${tracks.length} track(s); the rest were refused`);
-    }
-    await selectQueue(device);
-    await device.play();
-  });
-  roomLocalQueueContext.set(roomName, new Map(tracks.map((t) => [t.uri, t])));
-}
-
-// Raw transport diagnostics for the Local Music Library hardware
-// verification: surfaces what the SPEAKER itself says about the current
-// session, so a 701/711 can be attributed precisely rather than
-// guessed at. The three tells: GetMediaInfo.CurrentURI distinguishes
-// queue playback (x-rincon-queue:...) from direct-URI playback and
-// NrTracks shows the queue length; GetTransportInfo gives the true
-// transport state; and GetCurrentTransportActions is the speaker's own
-// list of which controls it will accept RIGHT NOW -- if "Pause" isn't
-// in that list while music is playing, the speaker classified the
-// content as unpausable (a stream), which is a metadata/classification
-// problem, not a panel bug.
-async function getTransportDebug(roomName) {
-  if (usingMock) return { mock: true };
-  const device = findDevice(roomName);
-  if (!device) throw new Error(`Room not found: ${roomName}`);
-  const svc = device.avTransportService();
-  const safe = async (fn) => {
-    try { return await fn(); } catch (err) { return { error: err.message }; }
-  };
-  const [mediaInfo, transportInfo, positionInfo, actions] = await Promise.all([
-    safe(() => svc.GetMediaInfo()),
-    safe(() => svc.GetTransportInfo()),
-    safe(() => svc.GetPositionInfo()),
-    safe(() => svc.GetCurrentTransportActions())
-  ]);
-  const currentURI = (mediaInfo && mediaInfo.CurrentURI) || '';
-  // Full metadata XML is huge and mostly noise here -- keep a preview.
-  if (positionInfo && typeof positionInfo.TrackMetaData === 'string') {
-    positionInfo.TrackMetaData = positionInfo.TrackMetaData.slice(0, 400);
-  }
-  return {
-    room: roomName,
-    queueMode: currentURI.startsWith('x-rincon-queue:'),
-    transportState: (transportInfo && transportInfo.CurrentTransportState) || null,
-    allowedActions: (actions && actions.Actions) || actions || null,
-    queueLength: (mediaInfo && mediaInfo.NrTracks) || null,
-    trackNumber: (positionInfo && positionInfo.Track) || null,
-    trackDuration: (positionInfo && positionInfo.TrackDuration) || null,
-    position: (positionInfo && positionInfo.RelTime) || null,
-    mediaInfo,
-    positionInfo
-  };
 }
 
 // targetRoomName = the room that will start playing (the one you had
@@ -4094,17 +4495,16 @@ async function getTransportDebug(roomName) {
 // one entirely)
 async function playLineInFrom(targetRoomName, sourceRoomName) {
   if (usingMock) return;
-  const targetDevice = findDevice(targetRoomName);
-  if (!targetDevice) return;
-  cancelQueueFill(targetRoomName);
-  roomPlaylistContext.delete(targetRoomName);
-  roomLocalQueueContext.delete(targetRoomName);
-  await guarded(`playLineInFrom(${targetRoomName} <- ${sourceRoomName})`, async () => {
+  const coordName = coordinatorNameFor(targetRoomName);
+  const targetDevice = findDevice(coordName);
+  if (!targetDevice) throw new Error(`Room not found: ${targetRoomName}`);
+  await startPlay(coordName, `linein:${sourceRoomName}`, () => guarded(`playLineInFrom(${coordName} <- ${sourceRoomName})`, async () => {
     const uuid = await getDeviceUUID(sourceRoomName);
-    debugLog.info('sonos', `playLineInFrom: resolved sourceRoomName="${sourceRoomName}" -> uuid=${uuid}`);
-    if (!uuid) throw new Error(`Could not resolve device UUID for ${sourceRoomName}`);
+    if (!uuid) throw new Error(`${sourceRoomName} is not answering`);
+    roomPlaylistContext.delete(coordName);
+    roomFavoriteContext.delete(coordName);
     await targetDevice.setAVTransportURI(`x-rincon-stream:${uuid}`);
-  });
+  }));
 }
 
 // Line-In detection has a confirmed real limit, not a guess: tested
@@ -4139,7 +4539,7 @@ async function getLineInCurrentName(roomName) {
   if (!device) return null;
   try {
     const audioIn = new Services.AudioIn(device.host, device.port);
-    const attrs = await audioIn.GetAudioInputAttributes({});
+    const attrs = await withTimeout(audioIn.GetAudioInputAttributes({}), DEVICE_CALL_TIMEOUT_MS, 'GetAudioInputAttributes');
     const name = attrs.CurrentName || null;
     lineInNameCache[key] = { name, at: now };
     return name;
@@ -4149,6 +4549,8 @@ async function getLineInCurrentName(roomName) {
   }
 }
 
+const LINE_IN_ROOMS_CACHE_MS = 5 * 60 * 1000;
+let lineInRoomsCache = { rooms: null, at: 0 };
 async function getLineInRooms() {
   if (usingMock) {
     return [{ roomName: 'Living Room', title: 'Living Room', currentName: 'CD Player' }];
@@ -4167,40 +4569,32 @@ async function getLineInRooms() {
     );
   }
 
+  if (lineInRoomsCache.rooms && Date.now() - lineInRoomsCache.at < LINE_IN_ROOMS_CACHE_MS) return lineInRoomsCache.rooms;
+  let missing = false; // a speaker that didn't answer is asked again next time
   const results = await Promise.all(
     [...devicesByName.entries()].map(async ([key, device]) => {
       const name = displayNameByKey.get(key) || key;
+      if (lastReachable.get(device) === false) {
+        missing = true;
+        return null;
+      }
       try {
         const audioIn = new Services.AudioIn(device.host, device.port);
-        const attrs = await audioIn.GetAudioInputAttributes({});
-        debugLog.info('sonos', `Line-In RAW diagnostic for ${name}: ${JSON.stringify(attrs)}`);
+        const attrs = await withTimeout(audioIn.GetAudioInputAttributes({}), DEVICE_CALL_TIMEOUT_MS, 'GetAudioInputAttributes');
         lineInNameCache[name.toLowerCase()] = { name: attrs.CurrentName || null, at: Date.now() };
         return { roomName: name, title: name, currentName: attrs.CurrentName || null };
       } catch (err) {
-        debugLog.info('sonos', `Line-In RAW diagnostic for ${name}: query failed (${err.message}) -- likely no line-in hardware on this model`);
+        // Refused = this model has no line-in; no answer = unknown.
+        if (/timed out|timeout|ECONN|EHOST|ENET/i.test(err.message)) missing = true;
         return null;
       }
     })
   );
   const filtered = results.filter((r) => r !== null);
   filtered.sort((a, b) => a.title.localeCompare(b.title));
+  if (!missing) lineInRoomsCache = { rooms: filtered, at: Date.now() };
   return filtered;
 }
-
-// Actually tests each hardware-capable Line-In candidate for a real
-// signal, rather than just listing "has the port" -- confirmed possible
-// because a genuinely connected input echoes back a populated stream URI
-// when queried right after switching to it, while an unconnected one
-// (has the port, nothing plugged in) reports back empty/null. There's no
-// passive way to check this -- it requires actually switching sources,
-// which means:
-//   - This BRIEFLY interrupts whatever targetRoomName is currently
-//     playing, once per candidate (~2s each).
-//   - It attempts to restore targetRoomName's exact previous source
-//     afterward (snapshotted via GetMediaInfo before testing), but this
-//     is best-effort -- some sources (e.g. certain radio stations) may
-//     not resume perfectly cleanly.
-
 
 // NOTE ON THIRD-PARTY SERVICES (Amazon Music, Pandora, Spotify, etc.):
 // ListAvailableServices() was tried here and confirmed (via a real
@@ -4296,7 +4690,7 @@ async function fetchPlaylistsFresh(roomName) {
   const withService = await Promise.all(
     items.map(async (item) => {
       try {
-        const tracks = await getCachedContainerItems(roomName, item.id);
+        const tracks = (await getContainerPage(roomName, item.id)).items;
         const serviceLabel = tracks.length > 0 ? tracks[0].serviceLabel : null;
         return { ...item, serviceLabel };
       } catch (err) {
@@ -4456,11 +4850,10 @@ module.exports = {
   snapshotGroupVolume,
   setQueueChangedCallback,
   setLibraryChangedCallback,
-  getCachedContainerItems,
   playItem,
   playPlaylistTrack,
-  playTracksAsQueue,
-  getTransportDebug,
   playLineInFrom,
-  isMock
+  isMock,
+  isSearching: () => searching,
+  onSpeakersFound
 };

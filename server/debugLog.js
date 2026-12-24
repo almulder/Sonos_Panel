@@ -1,13 +1,17 @@
 // server/debugLog.js
 //
-// Small in-memory ring buffer of recent log entries, exposed via
-// GET /api/debug so the touch panel itself can show a debug screen
-// (with a "copy to clipboard" button) instead of requiring someone to
-// go read the terminal window. Also means when this is deployed
-// headless on the Pi (no terminal attached), you're not blind.
+// One line per event to the container log (docker logs), with the local time
+// so a line can be matched to what was heard. The last few hundred are also
+// kept in memory for getEntries().
 
 const MAX_ENTRIES = 300;
 let entries = [];
+
+function stamp() {
+  const d = new Date();
+  const two = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
 
 function log(level, scope, message) {
   const entry = {
@@ -19,7 +23,7 @@ function log(level, scope, message) {
   entries.push(entry);
   if (entries.length > MAX_ENTRIES) entries.shift();
 
-  const line = `[${scope}] ${message}`;
+  const line = `${stamp()} [${scope}] ${message}`;
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);
   else console.log(line);

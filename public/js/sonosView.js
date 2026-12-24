@@ -210,16 +210,11 @@ const SonosView = (() => {
   const repeatDot = document.getElementById('sonosRepeatDot');
   const repeatOneEl = document.getElementById('sonosRepeatOne');
   if (repeatBtn) {
-    repeatBtn.addEventListener('click', async () => {
+    repeatBtn.addEventListener('click', () => {
       if (!focusedRoom || repeatBtn.disabled) return;
-      const current = (lastNowPlayingTrack && lastNowPlayingTrack.repeatMode) || 'off';
+      const current = shownMode('repeatMode') || 'off';
       const next = current === 'off' ? 'all' : (current === 'all' ? 'one' : 'off');
-      await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/repeat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: next })
-      });
-      await refreshNowPlaying();
+      setMode('repeatMode', next, 'repeat', { mode: next });
     });
   }
   const sleepTimerBtn = document.getElementById('sonosSleepTimerBtn');
@@ -247,37 +242,91 @@ const SonosView = (() => {
   let savedGroupsCache = [];
   let currentlyPlaying = false;
   let sliderDragActive = false; // guards against a poll-triggered re-render wiping an in-progress volume drag
+  let renderWaiting = false; // ...and this says one was held back meanwhile
+  let speakerStatus = { mock: false, searching: false };
 
-  async function api(path, options) {
-    const res = await fetch(path, options);
-    return res.json();
+  // Reads something from the server. Throws when that fails -- including when
+  // the server answers with an error, which used to be taken for an empty
+  // but successful answer ("No favorites found", volume "NaN").
+  async function api(path) {
+    const res = await fetch(path);
+    const data = await res.json().catch(() => undefined);
+    if (!res.ok || data === undefined || (data && data.error)) {
+      throw new Error((data && data.error) || `the server answered ${res.status}`);
+    }
+    return data;
   }
 
-  // Starts playback and reports whether it worked. api() hands back the
-  // error body of a failed request as if it were a success, which used to
-  // make every failed play look fine -- the screen jumped back to the
-  // Sources home and nothing played, with no hint why. Callers stay where
-  // they are and show a message instead.
-  async function postPlay(kind, body, title) {
-    let data = null;
-    let ok = false;
+  // Tells the server to do something. Never throws: the answer has `error`
+  // when it didn't work.
+  async function send(path, body, method = 'POST') {
     try {
-      const res = await fetch(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/${kind}`, {
-        method: 'POST',
+      const res = await fetch(path, {
+        method,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: body === undefined ? undefined : JSON.stringify(body)
       });
-      data = await res.json().catch(() => null);
-      ok = res.ok && !(data && data.error);
+      const data = (await res.json().catch(() => null)) || {};
+      if (!res.ok && !data.error) data.error = `the server answered ${res.status}`;
+      return data;
     } catch (err) {
-      data = { error: err.message };
+      return { error: err.message };
     }
-    if (ok) return true;
-    const code = ((data && data.error) || '').match(/errorCode>(\d+)</);
-    showPreviewMessage(
-      `Couldn't play "${title}"${code ? ` -- Sonos reported error ${code[1]}` : ''}. Check the log for details.`
-    );
-    return false;
+  }
+
+  const roomUrl = (kind, room = focusedRoom) => `/api/sonos/room/${encodeURIComponent(room)}/${kind}`;
+
+  // For sliders: one request at a time per address, always followed by the
+  // newest value, so a drag is heard while it happens without piling up.
+  const senders = new Map();
+  function sendLatest(url, key, value, onFailed) {
+    let s = senders.get(url);
+    if (!s) senders.set(url, s = { busy: false, want: null, last: null, at: 0 });
+    if (!s.busy && s.last === value && Date.now() - s.at < 1000) return;
+    s.want = value;
+    if (s.busy) return;
+    s.busy = true;
+    (async () => {
+      let failed = false;
+      while (s.want !== null) {
+        const v = s.want;
+        s.want = null;
+        failed = !!(await send(url, { [key]: v })).error;
+        s.last = failed ? null : v;
+        s.at = Date.now();
+        if (s.want !== null) await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      s.busy = false;
+      if (failed) onFailed();
+    })();
+  }
+
+  // One play at a time per screen: the tapped row shows it's starting, a
+  // second tap on it does nothing, and a tap on another row takes over.
+  // When it worked the panel goes back to the Sources home -- unless the
+  // person has already moved on to something else.
+  let playSeq = 0;
+  async function startPlay(row, kind, body, title, stay) {
+    if (!focusedRoom || (row && row.classList.contains('is-starting'))) return false;
+    playSeq += 1;
+    const seq = playSeq;
+    const view = viewSeq;
+    sourcePanelItems.querySelectorAll('.is-starting').forEach((el) => el.classList.remove('is-starting'));
+    if (row) row.classList.add('is-starting');
+    const result = await send(roomUrl(kind), body);
+    if (row) row.classList.remove('is-starting');
+    if (seq !== playSeq) return false;
+    if (result.error) {
+      const code = String(result.error).match(/errorCode>(\d+)</);
+      const text = `Couldn't play "${title}"${code ? ` -- Sonos reported error ${code[1]}` : ''}. Check the log for details.`;
+      if (view === viewSeq) showPreviewMessage(text);
+      else showNotice(`Couldn't play "${title}"`);
+      return false;
+    }
+    setTimeout(refreshNowPlaying, 800);
+    if (result.capped) showPreviewMessage(`Playing the first ${result.queued.toLocaleString()} of ${result.total.toLocaleString()} songs.`);
+    if (!stay && view === viewSeq) openSourceGroups();
+    return true;
   }
 
   function withClientTimeout(promise, ms) {
@@ -307,7 +356,8 @@ const SonosView = (() => {
     // list re-renders mid-drag (innerHTML is fully rebuilt below) --
     // simplest fix is to just skip re-rendering while a drag is active
     // and catch up once it ends.
-    if (sliderDragActive) return;
+    if (sliderDragActive) { renderWaiting = true; return; }
+    renderWaiting = false;
 
     if (showingGroupsPanel) {
       renderGroupsPanel();
@@ -335,6 +385,20 @@ const SonosView = (() => {
         members.forEach((member) => roomListEl.appendChild(buildMemberRow(member)));
       }
     });
+
+    if (speakerStatus.mock) {
+      const li = document.createElement('li');
+      li.className = 'roomlist__empty';
+      li.textContent = 'No Sonos speakers found yet. These rooms are only examples; the panel keeps looking.';
+      roomListEl.prepend(li);
+    } else if (rooms.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'roomlist__empty';
+      li.textContent = speakerStatus.searching
+        ? 'Looking for speakers\u2026 This goes on by itself until they answer.'
+        : 'No speakers found.';
+      roomListEl.appendChild(li);
+    }
 
     // The server leaves out rooms it can't reach. If that's the room this
     // screen is controlling, keep a greyed row for it instead of silently
@@ -372,29 +436,71 @@ const SonosView = (() => {
     valueLabel.className = 'roomrow__volvalue';
     valueLabel.textContent = String(room.volume);
 
-    slider.addEventListener('pointerdown', () => {
-      sliderDragActive = true;
-    });
-    slider.addEventListener('input', () => {
+    // Dragging sideways moves the level by as much as the finger moves; a tap
+    // is a small step towards it. The browser's own behaviour -- jumping to
+    // wherever the finger lands -- changed the volume of rooms whose slider
+    // was merely in the way of scrolling the list.
+    const STEP = 5;
+    const MOVE_PX = 8;
+    let shown = room.volume;
+    let drag = null; // { id, x0, start, moved }
+    let lastPointerAt = 0;
+    const show = (v) => {
+      shown = Math.max(0, Math.min(100, Math.round(v)));
+      slider.value = String(shown);
       valueLabel.textContent = slider.value;
-      if (room.name === focusedRoom && window.VolumeRail) {
-        window.VolumeRail.setValue(Number(slider.value));
+    };
+    const commit = () => {
+      setRoomVolume(room.name, shown);
+      if (room.name === focusedRoom && getMembersOf(room.name).length === 0 && window.VolumeRail) {
+        window.VolumeRail.setValue(shown);
       }
+    };
+    slider.addEventListener('pointerdown', (e) => {
+      if (drag) return;
+      drag = { id: e.pointerId, x0: e.clientX, start: shown, moved: false };
+      lastPointerAt = Date.now();
+      sliderDragActive = true;
+      try { slider.setPointerCapture(e.pointerId); } catch (err) { /* already gone */ }
     });
-    slider.addEventListener('change', async () => {
-      const newVolume = Number(slider.value);
-      room.volume = newVolume; // keep local model in sync until the next poll
-      await api(`/api/sonos/room/${encodeURIComponent(room.name)}/volume`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ volume: newVolume })
-      });
+    slider.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      lastPointerAt = Date.now();
+      const dx = e.clientX - drag.x0;
+      if (!drag.moved && Math.abs(dx) < MOVE_PX) return;
+      drag.moved = true;
+      const before = shown;
+      show(drag.start + (dx / Math.max(40, slider.clientWidth - 24)) * 100);
+      if (shown !== before) commit();
+    });
+    const release = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const d = drag;
+      drag = null;
+      lastPointerAt = Date.now();
       sliderDragActive = false;
-      // Adjusting one member's individual volume shifts the group's
-      // average -- keep the main rail (which shows group volume when
-      // focused room is grouped) in sync with that.
-      await syncVolumeRailToFocusedRoom();
-    });
+      if (e.type === 'pointerup' && !d.moved) {
+        const rect = slider.getBoundingClientRect();
+        const thumbX = rect.left + 12 + (d.start / 100) * (rect.width - 24);
+        if (Math.abs(e.clientX - thumbX) > 16) {
+          show(d.start + (e.clientX > thumbX ? STEP : -STEP));
+          commit();
+        }
+      } else if (d.moved) {
+        commit();
+      }
+      if (renderWaiting) setTimeout(() => { if (!sliderDragActive) render(); }, 0);
+    };
+    slider.addEventListener('pointerup', release);
+    slider.addEventListener('pointercancel', release);
+    slider.addEventListener('lostpointercapture', release);
+    // What the browser makes of the same touch is undone; arrow keys count.
+    ['input', 'change'].forEach((type) => slider.addEventListener(type, () => {
+      if (drag || Date.now() - lastPointerAt < 500) { show(shown); return; }
+      if (Number(slider.value) === shown) return;
+      show(Number(slider.value));
+      commit();
+    }));
 
     wrap.appendChild(slider);
     wrap.appendChild(valueLabel);
@@ -455,9 +561,12 @@ const SonosView = (() => {
 
     const main = document.createElement('div');
     main.className = 'roomrow__main';
-    main.addEventListener('click', async () => {
-      await selectFocusedRoom(room.name);
-      if (members.length > 0) toggleExpanded(room.name);
+    main.addEventListener('click', () => {
+      if (members.length > 0) {
+        if (expandedCoordinators.has(room.name)) expandedCoordinators.delete(room.name);
+        else expandedCoordinators.add(room.name);
+      }
+      selectFocusedRoom(room.name); // draws the list
     });
 
     const nameLine = document.createElement('div');
@@ -509,14 +618,13 @@ const SonosView = (() => {
   function buildMemberRow(room) {
     const li = document.createElement('li');
     li.className = 'roomrow roomrow--member';
+    if (room.name === focusedRoom) li.classList.add('is-focused');
 
     const main = document.createElement('div');
     main.className = 'roomrow__main roomrow__main--member';
     // Members are focusable too -- the volume rail then targets that
     // one room's own volume instead of the group master.
-    main.addEventListener('click', async () => {
-      await selectFocusedRoom(room.name);
-    });
+    main.addEventListener('click', () => selectFocusedRoom(room.name));
     if (room.muted) {
       const muteIcon = document.createElement('span');
       muteIcon.className = 'roomrow__mute-icon';
@@ -535,52 +643,126 @@ const SonosView = (() => {
     return li;
   }
 
-  function toggleExpanded(roomName) {
-    if (expandedCoordinators.has(roomName)) expandedCoordinators.delete(roomName);
-    else expandedCoordinators.add(roomName);
-    render();
+  // The room this screen controls is remembered on the device, so a tablet in
+  // the kitchen comes back as the kitchen after a reload. An address ending in
+  // ?room=Kitchen decides it instead, for a panel that must always start there.
+  const ROOM_KEY = 'panelRoom';
+  function rememberedRoom() {
+    const fromUrl = new URLSearchParams(window.location.search).get('room');
+    if (fromUrl) return fromUrl;
+    try { return localStorage.getItem(ROOM_KEY); } catch (err) { return null; }
   }
 
-
-
-
-  async function selectFocusedRoom(roomName) {
+  function focusRoom(roomName) {
     focusedRoom = roomName;
-    if (window.QueuePanel && window.QueuePanel.handleRoomFocused) {
-      window.QueuePanel.handleRoomFocused(roomName);
+    nowPlayingMisses = 0;
+    if (window.QueuePanel && window.QueuePanel.handleRoomFocused) window.QueuePanel.handleRoomFocused(roomName);
+  }
+
+  // Picks a room as soon as there is one to pick. After a power cut the
+  // speakers come up one by one, so this screen's own room can be missing at
+  // first: another one stands in until it shows up or someone picks a room.
+  let focusIsStandIn = false;
+  let lastTouchAt = 0;
+  document.addEventListener('pointerdown', () => { lastTouchAt = Date.now(); }, true);
+  function ensureFocus() {
+    if ((focusedRoom && !focusIsStandIn) || rooms.length === 0) return false;
+    const wanted = String(rememberedRoom() || '').toLowerCase();
+    const match = rooms.find((r) => r.name.toLowerCase() === wanted);
+    if (focusedRoom) {
+      // Not while someone is using the panel: the next update tries again.
+      if (!match || Date.now() - lastTouchAt < 20000) return false;
+      if (match.name === focusedRoom) { focusIsStandIn = false; return false; }
     }
+    focusIsStandIn = !!wanted && !match;
+    if (match && match.coordinator !== match.name) expandedCoordinators.add(match.coordinator);
+    focusRoom((match || getTopLevelRooms()[0] || rooms[0]).name);
+    return true;
+  }
+
+  function loadForRoom() {
+    showCachedNowPlaying();
+    refreshNowPlaying();
+    syncVolumeRailToFocusedRoom();
+  }
+
+  function selectFocusedRoom(roomName) {
+    const isNew = roomName !== focusedRoom;
+    if (isNew) {
+      focusRoom(roomName);
+      railHeldUntil = 0;
+    }
+    focusIsStandIn = false;
+    try { localStorage.setItem(ROOM_KEY, roomName); } catch (err) { /* private mode */ }
     // Highlight the tapped room first -- waiting for the speaker's answer
     // before repainting made a tap feel ignored on the slow wall panel.
     render();
     updateGroupLabel();
-    const cached = nowPlayingByRoom.get(roomName);
-    if (cached) {
-      renderNowPlaying(cached);
-    } else {
-      const live = rooms.find((r) => r.name === roomName);
-      if (live && !pendingPlayStateFor(roomName)) setPlayButton(!!live.playing);
-    }
-    await Promise.all([refreshNowPlaying(), syncVolumeRailToFocusedRoom()]);
+    if (isNew) loadForRoom();
+    else { refreshNowPlaying(); syncVolumeRailToFocusedRoom(); }
   }
 
-  async function refreshRooms() {
-    const data = await api('/api/sonos/rooms');
-    rooms = data.rooms;
-    if (!focusedRoom && rooms.length > 0) {
-      const topLevel = getTopLevelRooms();
-      focusedRoom = topLevel.length > 0 ? topLevel[0].name : rooms[0].name;
-      // Seed the queue tab's room knowledge at boot too -- the default
-      // focus here doesn't go through selectFocusedRoom().
-      if (window.QueuePanel && window.QueuePanel.handleRoomFocused) {
-        window.QueuePanel.handleRoomFocused(focusedRoom);
-      }
+  // Until the speaker answers: what it played when we last heard, or a blank
+  // card -- never the previous room's song.
+  function showCachedNowPlaying() {
+    const cached = nowPlayingByRoom.get(focusedRoom);
+    if (cached) { renderNowPlaying(cached); return; }
+    lastNowPlayingTrack = null;
+    renderNowPlaying(null);
+    titleEl.textContent = '\u2026';
+    const live = rooms.find((x) => x.name === focusedRoom);
+    if (live && !pendingPlayStateFor(focusedRoom)) setPlayButton(!!live.playing);
+  }
+
+  // A volume set here stays on screen while the speaker catches up: updates
+  // sent just before it would make the slider jump back and forth.
+  const VOLUME_HOLD_MS = 1500;
+  const heldVolumes = new Map(); // room -> { volume, until }
+  let volumeCheckTimer = null;
+  function setRoomVolume(name, volume) {
+    heldVolumes.set(name, { volume, until: Date.now() + VOLUME_HOLD_MS });
+    const room = rooms.find((x) => x.name === name);
+    if (room) room.volume = volume;
+    sendLatest(roomUrl('volume', name), 'volume', volume, () => {
+      heldVolumes.delete(name);
+      showNotice(`Couldn't change the volume of ${name}`);
+      refreshRooms().catch(() => {});
+    });
+    // Then whatever the speaker really made of it (it may have a limit).
+    clearTimeout(volumeCheckTimer);
+    volumeCheckTimer = setTimeout(() => refreshRooms().catch(() => {}), VOLUME_HOLD_MS + 200);
+  }
+
+  function applyRooms(newRooms) {
+    const now = Date.now();
+    rooms = (newRooms || []).map((x) => {
+      const held = heldVolumes.get(x.name);
+      if (!held) return x;
+      if (held.until > now) return { ...x, volume: held.volume };
+      heldVolumes.delete(x.name);
+      return x;
+    });
+    if (ensureFocus()) {
+      loadForRoom();
+      if (backStack.length === 0) openSourceGroups();
+      return true;
     }
+    return false;
+  }
+
+  // `fresh` asks the speakers; without it the server answers at once from
+  // what it last heard.
+  async function refreshRooms(fresh) {
+    const data = await api(`/api/sonos/rooms${fresh ? '?fresh=1' : ''}`);
+    speakerStatus = { mock: !!data.mock, searching: !!data.searching };
+    applyRooms(data.rooms);
     render();
+    updateGroupLabel();
+    syncVolumeRailToFocusedRoom();
   }
 
-  // Pull-to-refresh -- forces a genuinely fresh live query (the same
-  // one refreshRooms always does, which includes a real reachability
-  // check per room), so a room that's been reconnected shows back up
+  // Pull-to-refresh -- forces a genuinely fresh live query (which
+  // includes a real reachability check per room), so a room that's been reconnected shows back up
   // without needing a full page reload. Touch-only: only fires when
   // the list is already scrolled to the very top and the person pulls
   // down past a small threshold, so it doesn't fight with normal
@@ -622,10 +804,10 @@ const SonosView = (() => {
           await withClientTimeout(
             (async () => {
               if (showingGroupsPanel) {
-                await refreshRooms();
+                await refreshRooms(true);
                 await refreshSavedGroups();
               } else {
-                await refreshRooms();
+                await refreshRooms(true);
               }
             })(),
             8000
@@ -666,6 +848,8 @@ const SonosView = (() => {
     main.addEventListener('click', () => {
       showingGroupsPanel = true;
       render();
+      // May have been changed on another screen since.
+      refreshSavedGroups().catch(() => {});
     });
     const nameLine = document.createElement('div');
     nameLine.className = 'roomrow__nameline';
@@ -709,24 +893,7 @@ const SonosView = (() => {
 
       const main = document.createElement('div');
       main.className = 'roomrow__main';
-      main.addEventListener('click', () => window.PasscodeLock.require(async () => {
-        const result = await api('/api/sonos/group', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rooms: group.rooms })
-        });
-        expandedCoordinators.add(group.rooms[0]);
-        showingGroupsPanel = false;
-        render();
-        if (result && result.failed && result.failed.length > 0) {
-          // Non-blocking heads-up rather than a hard error -- the rooms
-          // that WERE reachable still grouped fine, this just flags
-          // that one or more didn't join this time. The saved group
-          // itself is untouched, so it'll just work again once that
-          // room's back.
-          showRoomUnreachableNotice(result.failed);
-        }
-      }));
+      main.addEventListener('click', () => window.PasscodeLock.require(() => applySavedGroup(group)));
       const nameLine = document.createElement('div');
       nameLine.className = 'roomrow__nameline';
       const name = document.createElement('span');
@@ -759,14 +926,52 @@ const SonosView = (() => {
     });
   }
 
-  // Small non-blocking status line reusing the artist label's existing
-  // "temporary message" pattern (see the skip-track error handling
-  // elsewhere) rather than introducing a whole new toast system for
-  // one rare case.
-  function showRoomUnreachableNotice(failedRooms) {
-    const original = artistEl.textContent;
-    artistEl.textContent = `Couldn't reach: ${failedRooms.join(', ')}`;
-    setTimeout(() => { refreshNowPlaying().catch(() => {}); }, 3000);
+  // The first room leads the group, and its music is what the group plays: a
+  // room that is playing goes first (this screen's own room before others),
+  // so tapping a group doesn't silence it.
+  let groupBusy = false;
+  async function applySavedGroup(group) {
+    if (groupBusy) return;
+    groupBusy = true;
+    const plays = (n) => rooms.some((x) => x.name === n && x.coordinator === n && x.playing);
+    const lead = (group.rooms.includes(focusedRoom) && plays(focusedRoom) && focusedRoom)
+      || group.rooms.find(plays)
+      || group.rooms[0];
+    showingGroupsPanel = false;
+    render();
+    showNotice(`Grouping ${group.name}\u2026`, 20000);
+    const result = await send('/api/sonos/group', { rooms: [lead, ...group.rooms.filter((n) => n !== lead)] });
+    groupBusy = false;
+    if (result.error) {
+      showNotice(`Couldn't make the group ${group.name}`);
+      return;
+    }
+    expandedCoordinators.add(lead);
+    if (group.rooms.includes(focusedRoom) && focusedRoom !== lead) selectFocusedRoom(lead);
+    else render();
+    // The rooms that were there still grouped fine; the saved group is
+    // untouched, so it just works again once the others are back.
+    if (result.failed && result.failed.length > 0) showNotice(`Couldn't reach: ${result.failed.join(', ')}`);
+    else clearNotice();
+  }
+
+  // A short message where the artist's name goes. It stays its few seconds
+  // even when the speaker sends something new meanwhile.
+  let notice = null; // { text, until }
+  function showNotice(text, ms = 4000) {
+    notice = { text, until: Date.now() + ms };
+    const mine = notice;
+    artistEl.textContent = text;
+    setTimeout(() => { if (notice === mine) clearNotice(); }, ms);
+  }
+  function clearNotice() {
+    notice = null;
+    renderArtist(lastNowPlayingTrack);
+  }
+  function renderArtist(track) {
+    if (notice && notice.until > Date.now()) artistEl.textContent = notice.text;
+    else if (track && track.lineInDeviceName) setLineInLabel(artistEl, track.lineInDeviceName);
+    else artistEl.textContent = track && track.artist ? track.artist : '\u00A0';
   }
 
   roomlistBackBtn.addEventListener('click', () => {
@@ -791,12 +996,12 @@ const SonosView = (() => {
     const noBtn = document.createElement('button');
     noBtn.className = 'confirm-btn confirm-btn--no';
     noBtn.textContent = 'No';
-    noBtn.addEventListener('click', () => document.body.removeChild(overlay));
+    noBtn.addEventListener('click', () => overlay.remove());
     const yesBtn = document.createElement('button');
     yesBtn.className = 'confirm-btn confirm-btn--yes';
     yesBtn.textContent = 'Yes';
     yesBtn.addEventListener('click', () => {
-      document.body.removeChild(overlay);
+      overlay.remove();
       onYes();
     });
     btnRow.appendChild(noBtn);
@@ -804,6 +1009,38 @@ const SonosView = (() => {
     box.appendChild(btnRow);
     overlay.appendChild(box);
     document.body.appendChild(overlay);
+  }
+
+  // Asks for a name in the panel's own box: the browser's prompt drops a
+  // phone out of full screen. onOk may throw to keep the box open.
+  function askName(message, initial, okLabel, onOk) {
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    overlay.innerHTML = '<div class="confirm-box"><p class="confirm-message"></p><input type="text" class="savegroup-nameinput confirm-input"><div class="confirm-buttons"><button class="confirm-btn confirm-btn--no">Cancel</button><button class="confirm-btn confirm-btn--ok"></button></div></div>';
+    const msg = overlay.querySelector('.confirm-message');
+    const input = overlay.querySelector('input');
+    const ok = overlay.querySelector('.confirm-btn--ok');
+    msg.textContent = message;
+    input.value = initial || '';
+    ok.textContent = okLabel;
+    overlay.querySelector('.confirm-btn--no').addEventListener('click', () => overlay.remove());
+    const go = async () => {
+      const name = input.value.trim();
+      if (!name || ok.disabled) return;
+      ok.disabled = true;
+      try {
+        await onOk(name);
+        overlay.remove();
+      } catch (err) {
+        msg.textContent = "That didn't work. Try again?";
+        ok.disabled = false;
+      }
+    };
+    ok.addEventListener('click', go);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    document.body.appendChild(overlay);
+    input.focus();
+    input.select();
   }
 
   // Creation/edit modal -- one shared implementation for both, since
@@ -855,6 +1092,10 @@ const SonosView = (() => {
     saveBtn.className = 'savegroup-savebtn';
     sheet.appendChild(saveBtn);
 
+    const status = document.createElement('p');
+    status.className = 'playlistpicker__status';
+    sheet.appendChild(status);
+
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'savegroup-deletebtn';
     deleteBtn.innerHTML = '\u{1F5D1}\uFE0F Delete Group';
@@ -862,12 +1103,18 @@ const SonosView = (() => {
 
     overlay.appendChild(sheet);
     document.body.appendChild(overlay);
-    return { overlay, title, checklist, nameInput, saveBtn, deleteBtn };
+    return { overlay, title, checklist, nameInput, saveBtn, deleteBtn, status };
   }
 
+  let groupModalSeq = 0;
   async function openGroupModal(existingGroup) {
+    groupModalSeq += 1;
+    const seq = groupModalSeq;
     if (!groupModalEl) groupModalEl = buildGroupModal();
-    const { overlay, title, checklist, nameInput, saveBtn, deleteBtn } = groupModalEl;
+    const { overlay, title, checklist, nameInput, saveBtn, deleteBtn, status } = groupModalEl;
+    status.textContent = '';
+    saveBtn.onclick = null;
+    deleteBtn.onclick = null;
     const isEdit = !!existingGroup;
     title.textContent = isEdit ? 'Edit Group' : 'Save a Group';
     saveBtn.textContent = isEdit ? 'Save Changes' : 'Save Group';
@@ -880,11 +1127,13 @@ const SonosView = (() => {
     // actually here right now" data matters most.
     checklist.innerHTML = '<div class="savegroup-checking">Checking rooms\u2026</div>';
     try {
-      await withClientTimeout(refreshRooms(), 8000);
+      await withClientTimeout(refreshRooms(true), 8000);
     } catch (err) {
       // If this somehow still times out, fall back to whatever's
       // already cached rather than leaving the modal stuck.
     }
+
+    if (seq !== groupModalSeq) return;
 
     let nameEditedByUser = isEdit; // don't clobber an existing custom name
     nameInput.value = existingGroup ? existingGroup.name : '';
@@ -943,30 +1192,33 @@ const SonosView = (() => {
 
     saveBtn.onclick = async () => {
       const selected = selectedRooms();
-      if (selected.length < 2) return;
-      const body = JSON.stringify({ name: nameInput.value, rooms: selected });
-      if (isEdit) {
-        await api(`/api/sonos/saved-groups/${encodeURIComponent(existingGroup.id)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body
-        });
-      } else {
-        await api('/api/sonos/saved-groups', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body
-        });
+      if (selected.length < 2) {
+        status.textContent = 'Tick at least two rooms.';
+        return;
+      }
+      status.textContent = 'Saving\u2026';
+      const body = { name: nameInput.value, rooms: selected };
+      const result = isEdit
+        ? await send(`/api/sonos/saved-groups/${encodeURIComponent(existingGroup.id)}`, body, 'PUT')
+        : await send('/api/sonos/saved-groups', body);
+      if (seq !== groupModalSeq) return;
+      if (result.error) {
+        status.textContent = "Couldn't save the group. Try again.";
+        return;
       }
       overlay.style.display = 'none';
-      await refreshSavedGroups();
+      refreshSavedGroups().catch(() => {});
     };
 
     deleteBtn.onclick = () => {
       showConfirm(`Delete "${existingGroup.name}"?`, async () => {
-        await api(`/api/sonos/saved-groups/${encodeURIComponent(existingGroup.id)}`, { method: 'DELETE' });
+        const result = await send(`/api/sonos/saved-groups/${encodeURIComponent(existingGroup.id)}`, undefined, 'DELETE');
+        if (result.error) {
+          status.textContent = "Couldn't delete the group. Try again.";
+          return;
+        }
         overlay.style.display = 'none';
-        await refreshSavedGroups();
+        refreshSavedGroups().catch(() => {});
       });
     };
   }
@@ -1038,42 +1290,68 @@ const SonosView = (() => {
     const bass = makeSlider('Bass', -10, 10);
     const treble = makeSlider('Treble', -10, 10);
     const loudness = makeToggleRow('Loudness');
+    const status = document.createElement('p');
+    status.className = 'playlistpicker__status';
+    sheet.appendChild(status);
 
     overlay.appendChild(sheet);
     document.body.appendChild(overlay);
-    return { overlay, title, bass, treble, loudness };
+    return { overlay, title, bass, treble, loudness, status };
   }
 
+  let settingsSeq = 0;
   async function openRoomSettings(roomName) {
     if (!settingsSheetEl) settingsSheetEl = buildSettingsSheet();
-    const { overlay, title, bass, treble, loudness } = settingsSheetEl;
+    const { overlay, title, bass, treble, loudness, status } = settingsSheetEl;
+    settingsSeq += 1;
+    const seq = settingsSeq;
     title.textContent = `${roomName} Sound`;
     overlay.style.display = 'flex';
 
-    const settings = await api(`/api/sonos/room/${encodeURIComponent(roomName)}/settings`);
-    if (!settings) return;
+    // Nothing can be changed until this room's own values are in: the sheet
+    // used to stay wired to the room it was opened for before.
+    [bass, treble].forEach(({ slider, valueEl }) => {
+      slider.oninput = null;
+      slider.onchange = null;
+      slider.disabled = true;
+      slider.value = '0';
+      valueEl.textContent = '\u2013';
+    });
+    loudness.onclick = null;
+    loudness.disabled = true;
+    loudness.classList.remove('is-active');
+    loudness.textContent = '\u2013';
+    status.textContent = 'Loading\u2026';
 
-    bass.slider.value = String(settings.bass);
-    bass.valueEl.textContent = String(settings.bass);
-    bass.slider.oninput = () => { bass.valueEl.textContent = bass.slider.value; };
-    bass.slider.onchange = async () => {
-      await api(`/api/sonos/room/${encodeURIComponent(roomName)}/bass`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value: Number(bass.slider.value) })
-      });
-    };
+    let settings;
+    try {
+      settings = await api(roomUrl('settings', roomName));
+      if (!settings) throw new Error('no answer');
+    } catch (err) {
+      if (seq === settingsSeq) status.textContent = `${roomName} isn't answering. Close this and try again.`;
+      return;
+    }
+    if (seq !== settingsSeq) return;
+    status.textContent = '';
 
-    treble.slider.value = String(settings.treble);
-    treble.valueEl.textContent = String(settings.treble);
-    treble.slider.oninput = () => { treble.valueEl.textContent = treble.slider.value; };
-    treble.slider.onchange = async () => {
-      await api(`/api/sonos/room/${encodeURIComponent(roomName)}/treble`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value: Number(treble.slider.value) })
-      });
+    const change = async (kind, body, undo) => {
+      const result = await send(roomUrl(kind, roomName), body);
+      if (seq !== settingsSeq) return;
+      status.textContent = result.error ? `${roomName} didn't take that.` : '';
+      if (result.error) undo();
     };
+    [[bass, 'bass'], [treble, 'treble']].forEach(([{ slider, valueEl }, kind]) => {
+      let known = settings[kind];
+      const show = (v) => { slider.value = String(v); valueEl.textContent = String(v); };
+      show(known);
+      slider.disabled = false;
+      slider.oninput = () => { valueEl.textContent = slider.value; };
+      slider.onchange = () => {
+        const before = known;
+        known = Number(slider.value);
+        change(kind, { value: known }, () => { known = before; show(before); });
+      };
+    });
 
     let loudnessOn = !!settings.loudness;
     const renderLoudness = () => {
@@ -1081,14 +1359,11 @@ const SonosView = (() => {
       loudness.textContent = loudnessOn ? 'On' : 'Off';
     };
     renderLoudness();
-    loudness.onclick = async () => {
+    loudness.disabled = false;
+    loudness.onclick = () => {
       loudnessOn = !loudnessOn;
       renderLoudness();
-      await api(`/api/sonos/room/${encodeURIComponent(roomName)}/loudness`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: loudnessOn })
-      });
+      change('loudness', { enabled: loudnessOn }, () => { loudnessOn = !loudnessOn; renderLoudness(); });
     };
   }
 
@@ -1100,6 +1375,14 @@ const SonosView = (() => {
   // panel each took 2-3 s.
   let nowPlayingInFlight = null;
   let nowPlayingAgain = false;
+  // A speaker that doesn't answer isn't one that plays nothing: the card
+  // stays as it is and the question is asked again a few times.
+  let nowPlayingMisses = 0;
+  function nowPlayingMissed() {
+    nowPlayingMisses += 1;
+    if (nowPlayingMisses <= 4) scheduleNowPlayingRefresh(1500);
+    else if (!lastNowPlayingTrack) titleEl.textContent = 'Not answering';
+  }
   function refreshNowPlaying() {
     if (!focusedRoom) return Promise.resolve();
     if (nowPlayingInFlight) {
@@ -1108,23 +1391,17 @@ const SonosView = (() => {
     }
     nowPlayingInFlight = (async () => {
       try {
-        let lastError = null;
         do {
           nowPlayingAgain = false;
-          lastError = null;
           const room = focusedRoom;
-          try {
-            const track = await api(`/api/sonos/nowplaying/${encodeURIComponent(room)}`);
-            // Focus moved while this was out: drop it, the room switch
-            // already asked for another round.
-            if (room === focusedRoom) renderNowPlaying(track);
-          } catch (err) {
-            // A blip on one round mustn't cancel the fresh round someone
-            // asked for meanwhile (e.g. right after toggling shuffle).
-            lastError = err;
-          }
+          let track = null;
+          try { track = await api(`/api/sonos/nowplaying/${encodeURIComponent(room)}`); } catch (err) { /* missed */ }
+          // Focus moved while this was out: drop it, the room switch
+          // already asked for another round.
+          if (room !== focusedRoom) continue;
+          if (track) renderNowPlaying(track);
+          else if (!nowPlayingAgain) nowPlayingMissed();
         } while (nowPlayingAgain && focusedRoom);
-        if (lastError) throw lastError;
       } finally {
         nowPlayingInFlight = null;
       }
@@ -1137,7 +1414,7 @@ const SonosView = (() => {
   let nowPlayingDebounceTimer = null;
   function scheduleNowPlayingRefresh(delayMs = 250) {
     clearTimeout(nowPlayingDebounceTimer);
-    nowPlayingDebounceTimer = setTimeout(() => { refreshNowPlaying().catch(() => {}); }, delayMs);
+    nowPlayingDebounceTimer = setTimeout(refreshNowPlaying, delayMs);
   }
 
   // Optimistic play/pause: the button flips on tap. Pandora and other
@@ -1199,7 +1476,10 @@ const SonosView = (() => {
     }
     lastNowPlayingRenderAt = Date.now();
     lastNowPlayingTrack = track;
-    if (track) nowPlayingByRoom.set(focusedRoom, track);
+    if (track) {
+      nowPlayingByRoom.set(focusedRoom, track);
+      nowPlayingMisses = 0;
+    }
     updateGroupLabel();
     // "Up Next" only exists for queue-backed playback (playlists,
     // local albums, anything driving the queue) -- hidden otherwise.
@@ -1231,11 +1511,7 @@ const SonosView = (() => {
       sourceLineEl.style.display = 'none';
       titleEl.textContent = 'Nothing playing';
     }
-    if (track && track.lineInDeviceName) {
-      setLineInLabel(artistEl, track.lineInDeviceName);
-    } else {
-      artistEl.textContent = track && track.artist ? track.artist : '\u00A0';
-    }
+    renderArtist(track);
     const reportedPlaying = !!(track && track.playing);
     const pending = pendingPlayStateFor(focusedRoom);
     if (pending && pending.playing === reportedPlaying) pendingPlayState = null;
@@ -1379,8 +1655,41 @@ const SonosView = (() => {
     return [h / 6, s, l];
   }
 
+  // Shuffle, repeat and crossfade change on the tap and stay so until the
+  // speaker reports the same, says no, or a few seconds pass. Taps are sent
+  // in order, so two quick ones on Repeat do reach "repeat one".
+  const heldModes = {}; // field -> { room, value, until }
+  let modeChain = Promise.resolve();
+  function shownMode(field) {
+    const held = heldModes[field];
+    const reported = lastNowPlayingTrack ? lastNowPlayingTrack[field] : undefined;
+    if (!held || held.room !== focusedRoom) return reported;
+    if (held.until < Date.now() || held.value === reported) {
+      delete heldModes[field];
+      return reported;
+    }
+    return held.value;
+  }
+  function setMode(field, value, kind, body) {
+    const room = focusedRoom;
+    const held = { room, value, until: Date.now() + 6000 };
+    heldModes[field] = held;
+    updateShuffleCrossfadeUI(lastNowPlayingTrack);
+    modeChain = modeChain.then(async () => {
+      const result = await send(roomUrl(kind, room), body);
+      if (result.error) {
+        if (heldModes[field] === held) delete heldModes[field];
+        if (room === focusedRoom) showNotice(`Couldn't change ${kind} right now`);
+        updateShuffleCrossfadeUI(lastNowPlayingTrack);
+      }
+      if (heldModes[field] === held || result.error) refreshNowPlaying();
+      return result;
+    });
+    return modeChain;
+  }
+
   function updateShuffleCrossfadeUI(track) {
-    const shuffleOn = !!(track && track.shuffleOn);
+    const shuffleOn = !!shownMode('shuffleOn');
     const shuffleAvailable = !track || track.shuffleAvailable !== false;
     shuffleBtn.classList.toggle('is-active', shuffleOn);
     shuffleBtn.setAttribute('aria-pressed', String(shuffleOn));
@@ -1391,7 +1700,7 @@ const SonosView = (() => {
     // Repeat rides the same play-mode string, so it's available exactly
     // where shuffle is (queue-backed playback, playlists included).
     if (repeatBtn) {
-      const mode = (track && track.repeatMode) || 'off';
+      const mode = shownMode('repeatMode') || 'off';
       repeatBtn.classList.toggle('is-active', mode !== 'off');
       repeatBtn.setAttribute('aria-pressed', String(mode !== 'off'));
       repeatBtn.disabled = !shuffleAvailable;
@@ -1403,7 +1712,7 @@ const SonosView = (() => {
       if (repeatOneEl) repeatOneEl.style.display = mode === 'one' ? '' : 'none';
     }
 
-    const crossfadeOn = !!(track && track.crossfadeOn);
+    const crossfadeOn = !!shownMode('crossfadeOn');
     crossfadeBtn.classList.toggle('is-active', crossfadeOn);
     crossfadeBtn.setAttribute('aria-pressed', String(crossfadeOn));
     crossfadeBtn.title = crossfadeOn ? 'Crossfade: on' : 'Crossfade: off';
@@ -1430,16 +1739,32 @@ const SonosView = (() => {
     }
   }
 
+  // The rail shows the group's level and mute for a room that leads one, the
+  // room's own otherwise. Not while someone is changing it here, nor right
+  // after: updates sent just before would make it jump back.
+  let railHeldUntil = 0;
+  let railSyncTimer = null;
+  function holdRail() {
+    railHeldUntil = Date.now() + VOLUME_HOLD_MS;
+    clearTimeout(railSyncTimer);
+    railSyncTimer = setTimeout(syncVolumeRailToFocusedRoom, VOLUME_HOLD_MS + 50);
+  }
+  const railBusy = () => Date.now() < railHeldUntil || window.VolumeRail.isDragging();
+
   async function syncVolumeRailToFocusedRoom() {
-    if (!focusedRoom || !window.VolumeRail) return;
-    const members = getMembersOf(focusedRoom);
-    if (members.length > 0) {
-      const data = await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/group-volume`);
-      window.VolumeRail.setValue(data.volume);
-    } else {
-      const room = rooms.find((r) => r.name === focusedRoom);
-      if (room) window.VolumeRail.setValue(room.volume);
+    if (!focusedRoom || !window.VolumeRail || railBusy()) return;
+    const room = focusedRoom;
+    const live = rooms.find((x) => x.name === room);
+    const members = getMembersOf(room);
+    if (live) window.VolumeRail.setMuted([live, ...members].every((x) => x.muted));
+    if (members.length === 0) {
+      if (live) window.VolumeRail.setValue(live.volume);
+      return;
     }
+    try {
+      const data = await api(roomUrl('group-volume', room));
+      if (room === focusedRoom && !railBusy()) window.VolumeRail.setValue(data.volume);
+    } catch (err) { /* keeps what it shows; the next change asks again */ }
   }
 
   playPauseBtn.addEventListener('click', async () => {
@@ -1471,20 +1796,14 @@ const SonosView = (() => {
     setTimeout(() => {
       if (pendingPlayState === pending) scheduleNowPlayingRefresh(0);
     }, PLAY_STATE_HOLD_MS + 100);
-    let result;
-    try {
-      result = await api(`/api/sonos/room/${encodeURIComponent(room)}/${action}`, { method: 'POST' });
-    } catch (err) {
-      result = { error: err.message };
-    } finally {
-      playPauseInFlight = false;
-    }
+    const result = await send(roomUrl(action, room));
+    playPauseInFlight = false;
     if (result && result.error) {
       if (pendingPlayState === pending) pendingPlayState = null;
       if (room === focusedRoom) {
         setPlayButton(wasPlaying);
         progress.setPlaying(wasPlaying);
-        artistEl.textContent = wasPlaying ? "Can't pause right now" : "Can't play right now";
+        showNotice(wasPlaying ? "Can't pause right now" : "Can't play right now");
       }
       scheduleNowPlayingRefresh(2000);
     } else {
@@ -1505,17 +1824,12 @@ const SonosView = (() => {
       if (upNextEl) upNextEl.style.display = 'none'; // it would name the song now in the title
       progress.update(0, 0, currentlyPlaying);
     }
-    let result;
-    try {
-      result = await api(`/api/sonos/room/${encodeURIComponent(room)}/${direction}`, { method: 'POST' });
-    } catch (err) {
-      result = { error: err.message };
-    }
+    const result = await send(roomUrl(direction, room));
     if (result && result.error) {
       if (room === focusedRoom) {
         // Put back what was showing before the guess, then the message.
         if (next && next.title && shownBefore === lastNowPlayingTrack) renderNowPlaying(shownBefore);
-        artistEl.textContent = direction === 'next' ? "Can't skip right now" : "Can't skip back right now";
+        showNotice(direction === 'next' ? "Can't skip right now" : "Can't skip back right now");
       }
       scheduleNowPlayingRefresh(2000);
     } else {
@@ -1528,13 +1842,7 @@ const SonosView = (() => {
   shuffleBtn.addEventListener('click', async () => {
     if (!focusedRoom || shuffleBtn.disabled) return;
     const nowOn = !shuffleBtn.classList.contains('is-active');
-    shuffleBtn.classList.toggle('is-active', nowOn); // optimistic, corrected by the next refresh either way
-    await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/shuffle`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: nowOn })
-    });
-    await refreshNowPlaying();
+    await setMode('shuffleOn', nowOn, 'shuffle', { enabled: nowOn });
     // S2 firmware physically reorders Q:0 when shuffle toggles (and
     // restores the original order on disable) -- refresh the queue tab
     // so the new order shows without tabbing away and back. The
@@ -1545,37 +1853,29 @@ const SonosView = (() => {
     }
   });
 
-  crossfadeBtn.addEventListener('click', async () => {
+  crossfadeBtn.addEventListener('click', () => {
     if (!focusedRoom) return;
     const nowOn = !crossfadeBtn.classList.contains('is-active');
-    crossfadeBtn.classList.toggle('is-active', nowOn);
-    await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/crossfade`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: nowOn })
-    });
-    await refreshNowPlaying();
+    setMode('crossfadeOn', nowOn, 'crossfade', { enabled: nowOn });
   });
 
   // Sleep timer picker -- covers everything from 15 minutes up to 12
   // hours. Values are in minutes; the server converts to the H:MM:SS
   // string ConfigureSleepTimer expects.
   const SLEEP_TIMER_OPTIONS_MINUTES = [15, 30, 45, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 420, 480, 540, 600, 660, 720];
+  async function setSleepTimer(minutes) {
+    sleepTimerOverlay.style.display = 'none';
+    if (!focusedRoom) return;
+    const result = await send(roomUrl('sleeptimer'), { minutes });
+    if (result.error) showNotice("Couldn't set the sleep timer");
+    refreshNowPlaying();
+  }
   function buildSleepTimerMenu() {
     sleepTimerMenu.innerHTML = '';
     const offItem = document.createElement('li');
     const offBtn = document.createElement('button');
     offBtn.textContent = 'Off';
-    offBtn.addEventListener('click', async () => {
-      sleepTimerOverlay.style.display = 'none';
-      if (!focusedRoom) return;
-      await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/sleeptimer`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ minutes: 0 })
-      });
-      await refreshNowPlaying();
-    });
+    offBtn.addEventListener('click', () => setSleepTimer(0));
     offItem.appendChild(offBtn);
     sleepTimerMenu.appendChild(offItem);
 
@@ -1583,16 +1883,7 @@ const SonosView = (() => {
       const li = document.createElement('li');
       const btn = document.createElement('button');
       btn.textContent = mins < 60 ? `${mins}m` : (mins % 60 === 0 ? `${mins / 60}h` : `${(mins / 60).toFixed(1)}h`);
-      btn.addEventListener('click', async () => {
-        sleepTimerOverlay.style.display = 'none';
-        if (!focusedRoom) return;
-        await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/sleeptimer`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ minutes: mins })
-        });
-        await refreshNowPlaying();
-      });
+      btn.addEventListener('click', () => setSleepTimer(mins));
       li.appendChild(btn);
       sleepTimerMenu.appendChild(li);
     });
@@ -1616,7 +1907,62 @@ const SonosView = (() => {
 
   // ---------------- Source browsing (two levels: groups, then items) ----------------
 
-  let currentGroup = null; // null = top-level groups list
+  // Counts up with every screen opened in this panel. An answer that arrives
+  // after the person has gone somewhere else is for an older number, and is
+  // dropped instead of painting over what they're looking at.
+  let viewSeq = 0;
+  let reloadQuietly = null; // refreshes what's on screen in place, where that makes sense
+
+  function startView(title, loadingText = 'Loading\u2026') {
+    viewSeq += 1;
+    reloadQuietly = null;
+    sourcePanelTitle.textContent = title;
+    showLoading(loadingText);
+    return viewSeq;
+  }
+
+  function showLoading(text) {
+    sourcePanelItems.innerHTML = '';
+    const li = document.createElement('li');
+    li.className = 'sourcepanel__loading';
+    li.textContent = text;
+    sourcePanelItems.appendChild(li);
+    return li;
+  }
+
+  function showLoadError(again) {
+    const li = showLoading("Couldn't load this. Tap here to try again.");
+    li.classList.add('sourcepanel__loading--retry');
+    li.addEventListener('click', again);
+    reloadQuietly = again;
+  }
+
+  async function loadView(title, path, show, live) {
+    const seq = startView(title);
+    let data;
+    try {
+      data = await api(path);
+    } catch (err) {
+      if (seq === viewSeq) showLoadError(() => loadView(title, path, show, live));
+      return;
+    }
+    if (seq !== viewSeq) return;
+    show(data);
+    if (live) {
+      reloadQuietly = async () => {
+        // Nor under the passcode pad: what it's asked for is in these rows.
+        const busy = () => window.PasscodeLock.isOpen();
+        if (busy()) return;
+        const fresh = await api(path).catch(() => null);
+        // Not under someone typing a name.
+        if (!fresh || busy() || seq !== viewSeq || sourcePanelItems.querySelector('input, .is-starting')) return;
+        const top = sourcePanelItems.scrollTop;
+        show(fresh);
+        sourcePanelItems.scrollTop = top;
+      };
+    }
+  }
+
   let previewMessageTimer = null;
 
   let backStack = []; // functions to call to go back one level, most recent last
@@ -1628,14 +1974,12 @@ const SonosView = (() => {
   async function openSourceGroups() {
     hideLibrarySearch();
     if (!focusedRoom) return;
-    currentGroup = null;
     backStack = [];
     updateBackButtonVisibility();
-    sourcePanelTitle.textContent = 'Select a Music Source';
-    sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-    const data = await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/source-groups`);
-    renderTopLevel(data.groups || []);
-    prefetchArtwork(data.groups || []); // fire-and-forget, doesn't block the UI
+    await loadView('Select a Music Source', roomUrl('source-groups'), (data) => {
+      renderTopLevel(data.groups || []);
+      prefetchArtwork(data.groups || []); // fire-and-forget, doesn't block the UI
+    }, true);
   }
 
   // Prefetches Favorites/Playlists artwork into the browser's own cache
@@ -1709,7 +2053,7 @@ const SonosView = (() => {
           );
           items = data.items || [];
         }
-        items.forEach((item) => urls.push(item.albumArtUrl));
+        items.forEach((item) => urls.push(Art.small(item.albumArtUrl)));
       } catch (err) {
         // Best-effort per group -- one group failing (timeout, error,
         // etc) shouldn't stop every other group from being prefetched.
@@ -1729,18 +2073,16 @@ const SonosView = (() => {
     updateBackButtonVisibility();
 
     if (group.isLineInRoot) {
-      currentGroup = 'Line-In';
-      sourcePanelTitle.textContent = 'Line-In';
-      sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-      const data = await api('/api/sonos/linein-rooms');
-      const items = (data.rooms || []).map((r) => ({
-        title: r.title,
-        roomName: r.roomName,
-        currentName: r.currentName,
-        browsable: false,
-        isLineInLeaf: true
-      }));
-      renderLeafItems(items, 'No Line-In rooms detected. Check the DBG panel if this looks wrong.');
+      await loadView('Line-In', '/api/sonos/linein-rooms', (data) => {
+        const items = (data.rooms || []).map((x) => ({
+          title: x.title,
+          roomName: x.roomName,
+          currentName: x.currentName,
+          browsable: false,
+          isLineInLeaf: true
+        }));
+        renderLeafItems(items, 'No speakers with a Line-In found.');
+      });
       return;
     }
 
@@ -1751,39 +2093,30 @@ const SonosView = (() => {
     }
 
     if (group.isLocalLibraryRoot) {
-      currentGroup = 'Network Music Library';
-      sourcePanelTitle.textContent = 'Network Music Library';
-      sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-      const data = await api('/api/local/library-categories');
-      renderLibraryCategories(data.categories || [], LOCAL_LIBRARY_GROUP);
+      await loadView('Network Music Library', '/api/local/library-categories',
+        (data) => renderLibraryCategories(data.categories || [], LOCAL_LIBRARY_GROUP));
       return;
     }
 
     if (group.isMusicLibraryRoot) {
-      currentGroup = 'Sonos Music Library';
-      sourcePanelTitle.textContent = 'Sonos Music Library';
-      sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-      const data = await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/music-library`);
-      renderLibraryCategories(data.categories || []);
+      await loadView('Sonos Music Library', roomUrl('music-library'), (data) => renderLibraryCategories(data.categories || []));
       return;
     }
 
     if (group.isPlaylistRoot) {
-      currentGroup = 'Local Playlists';
-      sourcePanelTitle.textContent = 'Local Playlists';
-      sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-      const data = await api(`/api/playlists?room=${encodeURIComponent(focusedRoom)}`);
-      renderPlaylistsScreen(data || {});
+      await loadView('Local Playlists', `/api/playlists?room=${encodeURIComponent(focusedRoom)}`,
+        (data) => renderPlaylistsScreen(data || {}), true);
       return;
     }
 
-    currentGroup = group.title;
-    sourcePanelTitle.textContent = group.id && String(group.id).startsWith('svc:') ? displayService(group.title) : group.title;
-    sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-    const data = await api(
-      `/api/sonos/room/${encodeURIComponent(focusedRoom)}/favorites-by-group?group=${encodeURIComponent(group.title)}`
-    );
-    renderLeafItems(data.items || [], 'Nothing here.');
+    await openFavorites(group.id && String(group.id).startsWith('svc:') ? displayService(group.title) : group.title, group.title);
+  }
+
+  // The favorites of one service, or of one account at that service.
+  function openFavorites(title, group, sn) {
+    const account = sn === undefined ? '' : `&sn=${encodeURIComponent(sn)}`;
+    return loadView(title, `${roomUrl('favorites-by-group')}?group=${encodeURIComponent(group)}${account}`,
+      (data) => renderLeafItems(data.items || [], 'Nothing here.'), true);
   }
 
   // The Local Playlists screen: the panel's own playlists (with a "New
@@ -1808,9 +2141,10 @@ const SonosView = (() => {
     const art = document.createElement('div');
     art.className = 'sourcepanel__art';
     if (item.albumArtUrl) {
-      art.style.backgroundImage = `url("${item.albumArtUrl}")`;
+      Art.lazy(art, item.albumArtUrl);
       art.style.backgroundSize = 'cover';
     } else {
+      // Artists, genres and folders have no picture of their own.
       art.classList.add('sourcepanel__art--letter');
       const first = (item.title || '').trim().charAt(0).toUpperCase();
       art.textContent = /[A-Z0-9]/.test(first) ? first : '#';
@@ -1839,19 +2173,24 @@ const SonosView = (() => {
         const save = document.createElement('button');
         save.className = 'sourcepanel__actionbtn sourcepanel__actionbtn--primary';
         save.textContent = 'Save';
-        save.addEventListener('click', async (e2) => {
+        const go = async (e2) => {
           e2.stopPropagation();
           const next = input.value.trim();
-          if (!next) return;
-          if (next === item.title) { await openPlaylistRoot(); return; }
+          if (!next || save.disabled) return;
+          if (next === item.title) { openPlaylistRoot(); return; }
+          save.disabled = true;
           save.textContent = '…';
-          await api(`${base}/${encodeURIComponent(item.id)}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title: next, currentTitle: item.title })
-          });
-          await openPlaylistRoot();
-        });
+          const result = await send(`${base}/${encodeURIComponent(item.id)}`, { title: next, currentTitle: item.title }, 'PUT');
+          if (result.error) {
+            save.disabled = false;
+            save.textContent = 'Save';
+            showPreviewMessage(`Couldn't rename "${item.title}".`);
+            return;
+          }
+          openPlaylistRoot();
+        };
+        save.addEventListener('click', go);
+        input.addEventListener('keydown', (e2) => { if (e2.key === 'Enter') go(e2); });
         const cancel = document.createElement('button');
         cancel.className = 'sourcepanel__actionbtn';
         cancel.textContent = 'Cancel';
@@ -1865,8 +2204,9 @@ const SonosView = (() => {
         del.addEventListener('click', (e2) => {
           e2.stopPropagation();
           showConfirm(`Are you sure you want to delete "${item.title}"?`, async () => {
-            await api(`${base}/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-            await openPlaylistRoot();
+            const result = await send(`${base}/${encodeURIComponent(item.id)}`, undefined, 'DELETE');
+            if (result.error) showPreviewMessage(`Couldn't delete "${item.title}".`);
+            else openPlaylistRoot();
           });
         });
         labelBlock.appendChild(input);
@@ -1935,14 +2275,17 @@ const SonosView = (() => {
         const go = async (e2) => {
           if (e2) e2.stopPropagation();
           const name = input.value.trim();
-          if (!name) return;
+          if (!name || save.disabled) return;
+          save.disabled = true;
           save.textContent = '…';
-          await api('/api/playlists', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title: name })
-          });
-          await openPlaylistRoot();
+          const result = await send('/api/playlists', { title: name });
+          if (result.error) {
+            save.disabled = false;
+            save.textContent = 'Create';
+            showPreviewMessage("Couldn't create that playlist.");
+            return;
+          }
+          openPlaylistRoot();
         };
         save.addEventListener('click', go);
         input.addEventListener('keydown', (e2) => { if (e2.key === 'Enter') go(e2); });
@@ -2000,29 +2343,25 @@ const SonosView = (() => {
       sonosLists.forEach((item) => {
         sourcePanelItems.appendChild(buildPlaylistRow(item, {
           editBase: '/api/sonos/playlists',
-          onOpen: async () => {
-            backStack.push(openPlaylistRoot);
-            updateBackButtonVisibility();
-            sourcePanelTitle.textContent = item.title;
-            sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading…</li>';
-            const items = await fetchAllContainerItems(item.id);
-            renderLeafItems(items, 'Nothing here.', item.id, item.title);
-          }
+          onOpen: openInLibrary(item, 'SQ:')
         }));
       });
     }
   }
 
   function showPreviewMessage(text) {
-    sourcePanelItems.insertAdjacentHTML(
-      'afterbegin',
-      `<li class="sourcepanel__loading" id="previewMsg">${text}</li>`
-    );
+    const old = document.getElementById('previewMsg');
+    if (old) old.remove();
+    const li = document.createElement('li');
+    li.className = 'sourcepanel__loading sourcepanel__message';
+    li.id = 'previewMsg';
+    li.textContent = text;
+    sourcePanelItems.prepend(li);
     if (previewMessageTimer) clearTimeout(previewMessageTimer);
     previewMessageTimer = setTimeout(() => {
       const el = document.getElementById('previewMsg');
       if (el) el.remove();
-    }, 3500);
+    }, 5000);
   }
 
   // Amber dot (same look as the playing dot on room rows) in front of any
@@ -2137,7 +2476,7 @@ const SonosView = (() => {
   }
 
   // ---------------- Add to playlist ----------------
-  // Shared picker: lists existing Sonos Playlists plus a "New
+  // Shared picker: lists the panel's own Local Playlists plus a "New
   // playlist" option. Used from music library rows (a single track or
   // a whole album) -- the caller just hands over a payload describing
   // what to add.
@@ -2172,7 +2511,10 @@ const SonosView = (() => {
     return { overlay, title, list, status };
   }
 
+  let pickerSeq = 0;
   async function openPlaylistPicker(label, payload) {
+    pickerSeq += 1;
+    const seq = pickerSeq;
     if (!playlistPickerEl) playlistPickerEl = buildPlaylistPicker();
     const { overlay, title, list, status } = playlistPickerEl;
     title.textContent = `Add "${label}" to\u2026`;
@@ -2180,10 +2522,14 @@ const SonosView = (() => {
     overlay.style.display = 'flex';
     list.innerHTML = '<div class="savegroup-checking">Loading playlists\u2026</div>';
 
-    // NOTE: this route responds with { items }, not { playlists } --
-    // reading the wrong key here was why the picker always showed an
-    // empty list.
-    const data = await api('/api/playlists');
+    let data;
+    try {
+      data = await api('/api/playlists');
+    } catch (err) {
+      if (seq === pickerSeq) list.innerHTML = '<div class="savegroup-checking">Couldn\'t load the playlists. Close this and try again.</div>';
+      return;
+    }
+    if (seq !== pickerSeq) return;
     const playlists = data.local || [];
     list.innerHTML = '';
     if (data.enabled === false) {
@@ -2191,14 +2537,17 @@ const SonosView = (() => {
       return;
     }
 
+    // One tap, one add: a second tap used to add everything twice.
+    let adding = false;
+    const closeSoon = (ms) => setTimeout(() => { if (seq === pickerSeq) overlay.style.display = 'none'; }, ms);
     async function addTo(playlistId) {
+      if (adding) return;
+      adding = true;
       status.textContent = 'Adding\u2026';
-      const result = await api(`/api/playlists/${encodeURIComponent(playlistId)}/add`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, label, room: focusedRoom })
-      });
-      if (result && result.error) {
+      const result = await send(`/api/playlists/${encodeURIComponent(playlistId)}/add`, { ...payload, label, room: focusedRoom });
+      if (seq !== pickerSeq) return;
+      if (result.error) {
+        adding = false;
         status.textContent = `Couldn't add: ${result.error}`;
         return;
       }
@@ -2206,7 +2555,7 @@ const SonosView = (() => {
         // Big lists are added by the panel in the background; progress
         // shows in the log and the playlist fills up as it goes.
         status.textContent = `Adding ${result.total} songs in the background — this can take a few minutes.`;
-        setTimeout(() => { overlay.style.display = 'none'; }, 2500);
+        closeSoon(2500);
         return;
       }
       // A container add reports per-track results, since some tracks
@@ -2216,7 +2565,7 @@ const SonosView = (() => {
       } else {
         status.textContent = result && result.added > 1 ? `Added ${result.added.toLocaleString()} songs.` : 'Added.';
       }
-      setTimeout(() => { overlay.style.display = 'none'; }, 900);
+      closeSoon(900);
     }
 
     const newRow = document.createElement('div');
@@ -2235,21 +2584,22 @@ const SonosView = (() => {
       const go = document.createElement('button');
       go.className = 'savegroup-savebtn';
       go.textContent = 'Create and add';
-      go.addEventListener('click', async () => {
+      const create = async () => {
         const name = input.value.trim();
-        if (!name) return;
+        if (!name || go.disabled) return;
+        go.disabled = true;
         status.textContent = 'Creating\u2026';
-        const created = await api('/api/playlists', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: name })
-        });
-        if (!created || !created.playlist) {
+        const created = await send('/api/playlists', { title: name });
+        if (seq !== pickerSeq) return;
+        if (created.error || !created.playlist) {
+          go.disabled = false;
           status.textContent = "Couldn't create that playlist";
           return;
         }
         await addTo(created.playlist.id);
-      });
+      };
+      go.addEventListener('click', create);
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
       wrap.appendChild(input);
       wrap.appendChild(go);
       list.appendChild(wrap);
@@ -2347,7 +2697,7 @@ const SonosView = (() => {
   let librarySearchTimer = null;
 
   function isSearchableCategory(categoryId) {
-    if (typeof categoryId !== 'string') return false;
+    if (typeof categoryId !== 'string' || categoryId === 'L:RECENT') return false;
     if (categoryId.startsWith('A:')) return categoryId !== 'A:PLAYLISTS';
     // Local Music Library categories search the same way (the server
     // treats "L:CATEGORY:term" as a search, mirroring Sonos's own
@@ -2371,43 +2721,50 @@ const SonosView = (() => {
     sourceSearchWrap.style.display = '';
   }
 
-  async function runLibrarySearch(term) {
+  const MIN_SEARCH_LENGTH = 2;
+  async function runLibrarySearch(term, force) {
     if (!librarySearchRoot) return;
+    clearTimeout(librarySearchTimer);
     const trimmed = term.trim();
     if (trimmed === '') {
       // Empty box means "show the whole category again".
       await showLibraryContainer(librarySearchRoot, librarySearchTitle, librarySearchRoot, true);
       return;
     }
-    sourcePanelTitle.textContent = `${librarySearchTitle}: ${trimmed}`;
-    sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Searching\u2026</li>';
-    const searchId = `${librarySearchRoot}:${encodeURIComponent(trimmed)}`;
-    const state = { containerId: searchId, title: librarySearchTitle, categoryId: librarySearchRoot, items: [], total: 0, nextStart: 0 };
-    await loadLibraryPage(state);
+    if (trimmed.length < MIN_SEARCH_LENGTH && !force) return; // half the library starts with "a"
+    startView(`${librarySearchTitle}: ${trimmed}`, 'Searching\u2026');
+    await loadLibraryPage({
+      containerId: `${librarySearchRoot}:${encodeURIComponent(trimmed)}`,
+      title: librarySearchTitle, categoryId: librarySearchRoot, term: trimmed,
+      items: [], total: 0, nextStart: 0, seq: viewSeq
+    });
   }
 
   sourceSearchInput.addEventListener('input', () => {
-    if (librarySearchTimer) clearTimeout(librarySearchTimer);
+    clearTimeout(librarySearchTimer);
     const term = sourceSearchInput.value;
     // Debounced so typing doesn't fire a Browse per keystroke against a
     // large library.
-    librarySearchTimer = setTimeout(() => runLibrarySearch(term), 400);
+    librarySearchTimer = setTimeout(() => runLibrarySearch(term), 500);
   });
   sourceSearchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      if (librarySearchTimer) clearTimeout(librarySearchTimer);
-      runLibrarySearch(sourceSearchInput.value);
-    }
+    if (e.key === 'Enter') runLibrarySearch(sourceSearchInput.value, true);
   });
   sourceSearchClear.addEventListener('click', () => {
     sourceSearchInput.value = '';
     runLibrarySearch('');
   });
 
+  // Back to a list left for something inside it, search included.
+  function reopenList(state) {
+    if (!state.term) return showLibraryContainer(state.containerId, state.title, state.categoryId);
+    showLibrarySearch(state.categoryId, state.title);
+    sourceSearchInput.value = state.term;
+    return runLibrarySearch(state.term, true);
+  }
+
   async function showLibraryContainer(containerId, title, categoryId, keepSearchBox) {
-    currentGroup = title;
-    sourcePanelTitle.textContent = title;
-    sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
+    startView(title);
     // The search box stays put at the category level and disappears once
     // you drill deeper (searching "albums by this artist" isn't a thing
     // Sonos exposes) -- keepSearchBox is set when re-showing a category
@@ -2417,34 +2774,37 @@ const SonosView = (() => {
     } else {
       hideLibrarySearch();
     }
-    const state = { containerId, title, categoryId, items: [], total: 0, nextStart: 0 };
-    await loadLibraryPage(state);
-  }
-
-  // Every song in a container, not just the first page -- the server
-  // pages Sonos browses 200 at a time, and a Sonos Playlist on the
-  // speakers can be much longer than that.
-  async function fetchAllContainerItems(containerId) {
-    let items = [];
-    for (;;) {
-      const data = await api(
-        `/api/sonos/room/${encodeURIComponent(focusedRoom)}/browse-container?id=${encodeURIComponent(containerId)}&start=${items.length}`
-      );
-      const page = data.items || [];
-      items = items.concat(page);
-      const total = typeof data.total === 'number' ? data.total : items.length;
-      if (page.length === 0 || items.length >= total) return items;
+    if (containerId === 'L:ALL') {
+      showLoading('Type at least two letters to search artists, albums and songs.');
+      return;
     }
+    await loadLibraryPage({ containerId, title, categoryId, items: [], total: 0, nextStart: 0, seq: viewSeq });
   }
 
   async function loadLibraryPage(state) {
-    const data = await api(
-      `/api/sonos/room/${encodeURIComponent(focusedRoom)}/browse-container?id=${encodeURIComponent(state.containerId)}&start=${state.nextStart}`
-    );
-    state.items = state.items.concat(data.items || []);
-    state.total = typeof data.total === 'number' ? data.total : state.items.length;
-    state.nextStart = state.items.length;
-    renderLibraryItems(state);
+    if (state.loading) return;
+    state.loading = true;
+    let data;
+    try {
+      data = await api(`${roomUrl('browse-container')}?id=${encodeURIComponent(state.containerId)}&start=${state.nextStart}`);
+    } catch (err) {
+      state.loading = false;
+      if (state.seq !== viewSeq) return;
+      const more = sourcePanelItems.querySelector('.sourcepanel__loadmore');
+      if (more) more.textContent = "Couldn't load more. Tap to try again.";
+      else showLoadError(() => reopenList(state));
+      return;
+    }
+    state.loading = false;
+    if (state.seq !== viewSeq) return;
+    const from = state.items.length;
+    const page = data.items || [];
+    state.items = state.items.concat(page);
+    const next = typeof data.next === 'number' ? data.next : state.nextStart + page.length;
+    // No progress: that was the end, whatever the total says.
+    state.total = typeof data.total === 'number' && next > state.nextStart ? data.total : next;
+    state.nextStart = next;
+    renderLibraryItems(state, from);
   }
 
   const LOCAL_SEP = '\u001f';
@@ -2475,80 +2835,57 @@ const SonosView = (() => {
     const playBtn = make('\u25B6  Play', true);
     const shuffleBtn2 = make('\u{1F500}  Shuffle', false);
     const fire = async (withShuffle) => {
+      if (playBtn.disabled) return;
       playBtn.disabled = true; shuffleBtn2.disabled = true;
       const first = state.items.find((it) => !it.browsable && it.uri);
+      const list = { playlistId: state.containerId, playlistTitle: state.title };
       if (first && state.items[0] === first) {
         // A list of songs (playlist, album): replace the queue with the
         // whole list -- big ones start at once and fill in behind.
         // Shuffle: the server shuffles the list, starts on its first
         // song and turns shuffle on (v0.24.5).
-        await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/play-playlist-track`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ playlistId: state.containerId, playlistTitle: state.title, uri: first.uri, index: 0, shuffle: withShuffle })
-        });
+        await startPlay(li, 'play-playlist-track', { ...list, uri: first.uri, index: positionOf(state, first), shuffle: withShuffle }, state.title, true);
       } else if (withShuffle && String(state.containerId).startsWith('L:')) {
         // An artist or genre: the server picks its songs at random.
-        await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/play-playlist-track`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ playlistId: state.containerId, playlistTitle: state.title, shuffle: true })
-        });
-      } else {
-        await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/queue/add`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ containerId: state.containerId, mode: 'now' })
-        });
-        if (withShuffle) {
-          await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/shuffle`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: true })
-          });
-        }
+        await startPlay(li, 'play-playlist-track', { ...list, shuffle: true }, state.title, true);
+      } else if (await startPlay(li, 'queue/add', { containerId: state.containerId, mode: 'now' }, state.title, true) && withShuffle) {
+        await send(roomUrl('shuffle'), { enabled: true });
       }
       playBtn.disabled = false; shuffleBtn2.disabled = false;
-      await refreshNowPlaying();
+      refreshNowPlaying();
     };
     playBtn.addEventListener('click', () => fire(false));
     shuffleBtn2.addEventListener('click', () => fire(true));
     return li;
   }
 
-  function renderLibraryItems(state) {
-    sourcePanelItems.innerHTML = '';
+  // Where a song stands in its list, which isn't always where it stands on
+  // screen: the server leaves out playlist songs it can't find.
+  const positionOf = (state, item) => (Number.isInteger(item.row) ? item.row : state.items.indexOf(item));
+
+  // `from`: the first item not on screen yet. A next page is added below the
+  // ones before it, so it costs the same however long the list has become.
+  function renderLibraryItems(state, from = 0) {
+    if (from === 0) sourcePanelItems.innerHTML = '';
+    const oldMore = sourcePanelItems.querySelector('.sourcepanel__loadmore');
+    if (oldMore) oldMore.remove();
     // Category roots (Artists, Albums...) are navigational, not playable
     // -- except Recently Added, which is both a category and a direct
     // track list worth a Play/Shuffle of its own.
-    if (isPlayableContainer(state.containerId) && (state.containerId !== state.categoryId || state.containerId === 'L:RECENT')) {
+    if (from === 0 && isPlayableContainer(state.containerId) && (state.containerId !== state.categoryId || state.containerId === 'L:RECENT')) {
       sourcePanelItems.appendChild(buildContainerActionsRow(state));
     }
-    if (state.items.length === 0) {
-      sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Nothing here.</li>';
+    if (state.items.length === 0 && state.nextStart >= state.total) {
+      showLoading(state.term ? `Nothing found for "${state.term}".` : 'Nothing here.');
       return;
     }
 
-    state.items.forEach((item, itemIndex) => {
+    state.items.slice(from).forEach((item) => {
       const li = document.createElement('li');
       li.className = 'sourcepanel__item';
 
-      const art = document.createElement('div');
-      art.className = 'sourcepanel__art';
-      if (item.albumArtUrl) {
-        art.style.backgroundImage = `url("${item.albumArtUrl}")`;
-        art.style.backgroundSize = 'cover';
-      } else {
-        // Artists, composers, genres and folders have no artwork of
-        // their own -- Sonos doesn't return any for those container
-        // types, so rather than an empty tile these get a letter badge
-        // in the theme accent. Albums and tracks fall through to real
-        // artwork as normal.
-        art.classList.add('sourcepanel__art--letter');
-        const first = (item.title || '').trim().charAt(0).toUpperCase();
-        art.textContent = /[A-Z0-9]/.test(first) ? first : '#';
-      }
-      li.appendChild(art);
+      li.appendChild(playlistArt(item));
+      if (state.categoryId === 'SQ:') markInUse(li, item);
 
       const labelBlock = document.createElement('div');
       labelBlock.className = 'sourcepanel__labelblock';
@@ -2570,7 +2907,7 @@ const SonosView = (() => {
         chevron.textContent = '\u203A';
         li.appendChild(chevron);
         li.addEventListener('click', () => {
-          backStack.push(() => showLibraryContainer(state.containerId, state.title, state.categoryId));
+          backStack.push(() => reopenList(state));
           updateBackButtonVisibility();
           showLibraryContainer(item.id, item.title, state.categoryId);
         });
@@ -2597,17 +2934,16 @@ const SonosView = (() => {
           // playPlaylistTrack server-side), so next/previous work.
           const queueWholeContainer = (state.total > 0 && state.total <= 200) || isPlayableContainer(state.containerId);
           if (queueWholeContainer) {
-            if (!(await postPlay('play-playlist-track', { playlistId: state.containerId, playlistTitle: state.title, uri: item.uri, index: itemIndex }, item.title))) return;
+            await startPlay(li, 'play-playlist-track', { playlistId: state.containerId, playlistTitle: state.title, uri: item.uri, index: positionOf(state, item) }, item.title);
           } else {
-            if (!(await postPlay('play-item', { uri: item.uri, metadata: item.metadata, serviceLabel: item.serviceLabel || item.groupTitle || null }, item.title))) return;
+            await startPlay(li, 'play-item', { uri: item.uri, metadata: item.metadata, serviceLabel: item.serviceLabel || item.groupTitle || null }, item.title);
           }
-          await openSourceGroups();
-          setTimeout(() => refreshNowPlaying().catch(() => {}), 800);
         });
         li.appendChild(buildQueueButton(item.title, { uri: item.uri, metadata: item.metadata }));
         li.appendChild(buildAddToPlaylistButton(item.title, { uri: item.uri, metadata: item.metadata }));
-        // Songs in a Local Playlist can be taken out of it.
-        if (String(state.containerId).startsWith(`L:LOCALPLAYLIST${LOCAL_SEP}`)) {
+        // Songs can be taken out of a Local Playlist, or one on the speakers.
+        const isLocal = String(state.containerId).startsWith(`L:LOCALPLAYLIST${LOCAL_SEP}`);
+        if (isLocal || String(state.containerId).startsWith('SQ:')) {
           const removeBtn = document.createElement('button');
           removeBtn.className = 'sourcepanel__removebtn';
           removeBtn.textContent = '\u2715';
@@ -2615,9 +2951,28 @@ const SonosView = (() => {
           removeBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             window.PasscodeLock.require(async () => {
+              if (removeBtn.disabled) return;
+              removeBtn.disabled = true;
               removeBtn.textContent = '\u2026';
-              await api(`/api/playlists/${encodeURIComponent(state.containerId)}/track/${itemIndex}`, { method: 'DELETE' });
-              await showLibraryContainer(state.containerId, state.title, state.categoryId);
+              const position = positionOf(state, item);
+              const base = isLocal ? '/api/playlists' : '/api/sonos/playlists';
+              const result = await send(`${base}/${encodeURIComponent(state.containerId)}/track/${position}`,
+                isLocal ? { entry: item.entry } : { uri: item.uri }, 'DELETE');
+              if (state.seq !== viewSeq) return;
+              if (result.error) {
+                // Most likely changed from another screen: show it as it is now.
+                await reopenList(state);
+                showPreviewMessage(`Couldn't remove "${item.title}".`);
+                return;
+              }
+              const at = state.items.indexOf(item);
+              state.items.splice(at, 1);
+              state.items.slice(at).forEach((x) => { if (Number.isInteger(x.row)) x.row -= 1; });
+              state.total -= 1;
+              state.nextStart -= 1;
+              li.remove();
+              if (state.items.length === 0) reopenList(state);
+              else updateLoadMore(state);
             });
           });
           li.appendChild(removeBtn);
@@ -2627,25 +2982,35 @@ const SonosView = (() => {
       sourcePanelItems.appendChild(li);
     });
 
-    if (state.items.length < state.total) {
-      const more = document.createElement('li');
+    updateLoadMore(state);
+  }
+
+  function updateLoadMore(state) {
+    let more = sourcePanelItems.querySelector('.sourcepanel__loadmore');
+    if (state.nextStart >= state.total) {
+      if (more) more.remove();
+      return;
+    }
+    if (!more) {
+      more = document.createElement('li');
       more.className = 'sourcepanel__item sourcepanel__loadmore';
-      more.textContent = `Load more (${state.items.length} of ${state.total})`;
-      more.addEventListener('click', async () => {
+      more.addEventListener('click', () => {
+        if (state.loading) return;
         more.textContent = 'Loading\u2026';
-        await loadLibraryPage(state);
+        loadLibraryPage(state);
       });
       sourcePanelItems.appendChild(more);
     }
+    more.textContent = `Load more (${state.nextStart.toLocaleString()} of ${state.total.toLocaleString()})`;
   }
 
-  function renderLeafItems(items, emptyMessage, playlistContainerId, playlistTitle) {
+  function renderLeafItems(items, emptyMessage) {
     sourcePanelItems.innerHTML = '';
     if (items.length === 0) {
       sourcePanelItems.innerHTML = `<li class="sourcepanel__loading">${emptyMessage}</li>`;
       return;
     }
-    items.forEach((item, index) => {
+    items.forEach((item) => {
       const li = document.createElement('li');
       li.className = 'sourcepanel__item';
       markInUse(li, item);
@@ -2685,19 +3050,22 @@ const SonosView = (() => {
           const save = document.createElement('button');
           save.className = 'sourcepanel__actionbtn sourcepanel__actionbtn--primary';
           save.textContent = 'Save';
-          save.addEventListener('click', async (e2) => {
+          const go = async (e2) => {
             e2.stopPropagation();
+            if (save.disabled) return;
+            save.disabled = true;
             save.textContent = '\u2026';
-            await api('/api/sonos/account-names', {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sn: item.sn, name: input.value.trim() })
-            });
-            const data = await api(
-              `/api/sonos/room/${encodeURIComponent(focusedRoom)}/favorites-by-group?group=${encodeURIComponent(item.serviceLabel)}`
-            );
-            renderLeafItems(data.items || [], 'Nothing here.');
-          });
+            const result = await send('/api/sonos/account-names', { sn: item.sn, name: input.value.trim() }, 'PUT');
+            if (result.error) {
+              save.disabled = false;
+              save.textContent = 'Save';
+              showPreviewMessage(`Couldn't rename "${item.title}".`);
+              return;
+            }
+            openFavorites(displayService(item.serviceLabel), item.serviceLabel);
+          };
+          save.addEventListener('click', go);
+          input.addEventListener('keydown', (e2) => { if (e2.key === 'Enter') go(e2); });
           labelBlock.appendChild(input);
           labelBlock.appendChild(save);
           input.focus();
@@ -2710,21 +3078,10 @@ const SonosView = (() => {
         chevron.textContent = '\u203A';
         li.appendChild(chevron);
 
-        li.addEventListener('click', async () => {
-          backStack.push(async () => {
-            sourcePanelTitle.textContent = item.serviceLabel;
-            const data = await api(
-              `/api/sonos/room/${encodeURIComponent(focusedRoom)}/favorites-by-group?group=${encodeURIComponent(item.serviceLabel)}`
-            );
-            renderLeafItems(data.items || [], 'Nothing here.');
-          });
+        li.addEventListener('click', () => {
+          backStack.push(() => openFavorites(displayService(item.serviceLabel), item.serviceLabel));
           updateBackButtonVisibility();
-          sourcePanelTitle.textContent = item.title;
-          sourcePanelItems.innerHTML = '<li class="sourcepanel__loading">Loading\u2026</li>';
-          const data = await api(
-            `/api/sonos/room/${encodeURIComponent(focusedRoom)}/favorites-by-group?group=${encodeURIComponent(item.serviceLabel)}&sn=${encodeURIComponent(item.sn)}`
-          );
-          renderLeafItems(data.items || [], 'Nothing here.');
+          openFavorites(item.title, item.serviceLabel, item.sn);
         });
 
         sourcePanelItems.appendChild(li);
@@ -2747,7 +3104,7 @@ const SonosView = (() => {
         const art = document.createElement('div');
         art.className = 'sourcepanel__art';
         if (item.albumArtUrl) {
-          art.style.backgroundImage = `url("${item.albumArtUrl}")`;
+          Art.lazy(art, item.albumArtUrl);
           art.style.backgroundSize = 'cover';
         }
         li.appendChild(art);
@@ -2772,49 +3129,13 @@ const SonosView = (() => {
           // focusedRoom is who starts playing; item.roomName is whose
           // physical line-in input gets relayed -- these can differ
           // (e.g. Storage Room playing what's plugged into Garage).
-          await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/play-linein`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sourceRoom: item.roomName })
-          });
-          await openSourceGroups();
-          setTimeout(() => refreshNowPlaying().catch(() => {}), 800);
-        } else if (playlistContainerId && item.uri) {
-          // A track within a playlist -- build the actual queue from
-          // the whole playlist and jump to this track, rather than
-          // playing it standalone with no next/previous context
-          // (confirmed via real testing: that left Sonos with nothing
-          // to skip to at all).
-          if (!(await postPlay('play-playlist-track', { playlistId: playlistContainerId, playlistTitle, uri: item.uri, index }, item.title))) return;
-          await openSourceGroups();
-          setTimeout(() => refreshNowPlaying().catch(() => {}), 800);
+          await startPlay(li, 'play-linein', { sourceRoom: item.roomName }, item.title);
         } else if (item.uri) {
-          if (!(await postPlay('play-item', { uri: item.uri, metadata: item.metadata, serviceLabel: item.serviceLabel || item.groupTitle || null }, item.title))) return;
-          await openSourceGroups();
-          setTimeout(() => refreshNowPlaying().catch(() => {}), 800);
+          await startPlay(li, 'play-item', { uri: item.uri, metadata: item.metadata, serviceLabel: item.serviceLabel || item.groupTitle || null }, item.title);
         } else {
-          showPreviewMessage(`"${item.title}" doesn't have a playable link -- check DBG panel for details.`);
+          showPreviewMessage(`"${item.title}" doesn't have a playable link.`);
         }
       });
-
-      // Sonos Playlists are editable; Imported Playlists (M3U files on
-      // the share) are not, so the remove control only appears for SQ:.
-      if (playlistContainerId && String(playlistContainerId).startsWith('SQ:')) {
-        const removeBtn = document.createElement('button');
-        removeBtn.className = 'sourcepanel__removebtn';
-        removeBtn.textContent = '\u2715';
-        removeBtn.setAttribute('aria-label', `Remove ${item.title} from ${playlistTitle}`);
-        removeBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          window.PasscodeLock.require(async () => {
-          removeBtn.textContent = '\u2026';
-          await api(`/api/sonos/playlists/${encodeURIComponent(playlistContainerId)}/track/${index}`, { method: 'DELETE' });
-          const items = await fetchAllContainerItems(playlistContainerId);
-          renderLeafItems(items, 'This playlist is empty.', playlistContainerId, playlistTitle);
-          });
-        });
-        li.appendChild(removeBtn);
-      }
 
       sourcePanelItems.appendChild(li);
     });
@@ -2831,20 +3152,26 @@ const SonosView = (() => {
     }
   });
 
+  const railKey = () => JSON.stringify([focusedRoom, ...rooms
+    .filter((r) => r.name === focusedRoom || r.coordinator === focusedRoom)
+    .map((r) => [r.name, r.coordinator, r.volume, r.muted])]);
+  let libraryChangedTimer = null;
+
   return {
+    // Whatever fails here comes in over the live connection instead, which
+    // also picks the room once the speakers are found.
     async init() {
-      await refreshRooms();
-      // Independent of each other once the room list (and so the
-      // focused room) is known -- no reason to make the sources list wait
-      // behind the speaker's now-playing answer.
-      await Promise.all([refreshNowPlaying(), syncVolumeRailToFocusedRoom(), openSourceGroups()]);
-      await refreshSavedGroups();
+      await Promise.all([
+        refreshRooms().catch(() => render()),
+        refreshSavedGroups().catch(() => {})
+      ]);
     },
-    async refreshFromSocket(newRooms) {
+    refreshFromSocket(newRooms) {
       const newRoomsJson = JSON.stringify(newRooms);
       const changed = newRoomsJson !== lastRoomsJson;
       lastRoomsJson = newRoomsJson;
-      rooms = newRooms;
+      const railBefore = railKey();
+      const moved = applyRooms(newRooms);
       // This used to refetch now-playing (and group volume) on EVERY room
       // list message -- many per second during a fast-poll burst -- which
       // was most of the request pile-up after a tap. Now-playing changes
@@ -2855,14 +3182,36 @@ const SonosView = (() => {
       const disagrees = focused && lastNowPlayingTrack && !!focused.playing !== !!lastNowPlayingTrack.playing;
       if (disagrees && !pendingPlayStateFor(focusedRoom)) scheduleNowPlayingRefresh(500);
       else if (Date.now() - lastNowPlayingRenderAt > 10000) scheduleNowPlayingRefresh(0);
-      if (!changed) return;
+      if (!changed && !moved) return;
       render();
       updateGroupLabel();
       // Keeps the main rail's displayed level fresh if volume changed
       // externally (e.g. from the official Sonos app) or as a side
       // effect of a group-volume adjustment redistributing per-room
-      // levels.
-      await syncVolumeRailToFocusedRoom();
+      // levels -- but only when it's this room or its group that changed.
+      if (railKey() !== railBefore) syncVolumeRailToFocusedRoom();
+    },
+    // After the connection was away: everything on screen may be old.
+    resync() {
+      refreshRooms().catch(() => {});
+      if (focusedRoom) refreshNowPlaying();
+      if (reloadQuietly) reloadQuietly();
+    },
+    setSpeakerStatus(mock, searching) {
+      const wasMock = speakerStatus.mock;
+      speakerStatus = { mock: !!mock, searching: !!searching };
+      if (wasMock && !mock) {
+        // The room this screen controlled was only an example.
+        focusedRoom = null;
+        refreshRooms().catch(() => {});
+      }
+      render();
+    },
+    // Favorites or playlists changed somewhere: the list on screen follows,
+    // without moving anyone who is in the middle of browsing.
+    handleLibraryChanged() {
+      clearTimeout(libraryChangedTimer);
+      libraryChangedTimer = setTimeout(() => { if (reloadQuietly) reloadQuietly(); }, 500);
     },
     // Lightweight signals from the server (see server/sonos.js's
     // AVTransport/GroupRenderingControl event handling) -- these just
@@ -2886,6 +3235,9 @@ const SonosView = (() => {
     // focused on a group MEMBER fetches its own view when either the
     // member or its coordinator signals.
     handleNowPlayingChanged(room, track) {
+      // Kept for when this screen switches to that room.
+      if (track) nowPlayingByRoom.set(room, track);
+      else nowPlayingByRoom.delete(room);
       if (!focusedRoom) return;
       if (room === focusedRoom) {
         if (track) renderNowPlaying(track);
@@ -2902,10 +3254,13 @@ const SonosView = (() => {
     // while the user's own finger is on the rail. Ungrouped rooms keep
     // following room.volume from the room list, so they ignore it.
     // Older servers send a bare signal (no room): re-check as before.
-    async handleGroupVolumeChanged(room, volume) {
+    async handleGroupVolumeChanged(room, volume, muted) {
       if (!focusedRoom || !window.VolumeRail) return;
       if (room && typeof volume === 'number') {
-        if (room === focusedRoom && getMembersOf(focusedRoom).length > 0) window.VolumeRail.setValue(volume);
+        if (room === focusedRoom && getMembersOf(focusedRoom).length > 0 && !railBusy()) {
+          window.VolumeRail.setValue(volume);
+          if (typeof muted === 'boolean') window.VolumeRail.setMuted(muted);
+        }
         return;
       }
       if (room) {
@@ -2914,10 +3269,8 @@ const SonosView = (() => {
       }
       await syncVolumeRailToFocusedRoom();
     },
-    // After the Sources refresh: back to the top-level list, freshly read.
-    reloadSources() {
-      return openSourceGroups();
-    },
+    confirm: showConfirm,
+    askName,
     getFocusedRoom() {
       return focusedRoom;
     },
@@ -2930,25 +3283,34 @@ const SonosView = (() => {
         roomName: focusedRoom
       };
     },
-    async setFocusedRoomVolume(v) {
+    // Fixes the balance between a group's rooms before the drag's stream of
+    // volume changes, so it survives a trip to zero.
+    snapshotGroupVolume() {
+      if (!focusedRoom || getMembersOf(focusedRoom).length === 0) return;
+      send(roomUrl('group-volume/snapshot'));
+    },
+    setFocusedRoomVolume(v) {
       if (!focusedRoom) return;
-      const members = getMembersOf(focusedRoom);
-      const endpoint = members.length > 0 ? 'group-volume' : 'volume';
-      await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ volume: v })
+      holdRail();
+      if (getMembersOf(focusedRoom).length === 0) {
+        setRoomVolume(focusedRoom, v);
+        return;
+      }
+      sendLatest(roomUrl('group-volume'), 'volume', v, () => {
+        railHeldUntil = 0;
+        showNotice("Couldn't change the group's volume");
+        syncVolumeRailToFocusedRoom();
       });
     },
     async setFocusedRoomMute(muted) {
       if (!focusedRoom) return;
-      const members = getMembersOf(focusedRoom);
-      const endpoint = members.length > 0 ? 'group-mute' : 'mute';
-      await api(`/api/sonos/room/${encodeURIComponent(focusedRoom)}/${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ muted })
-      });
+      holdRail();
+      const kind = getMembersOf(focusedRoom).length > 0 ? 'group-mute' : 'mute';
+      const result = await send(roomUrl(kind), { muted });
+      if (!result.error) return;
+      railHeldUntil = 0;
+      showNotice(muted ? "Couldn't mute" : "Couldn't unmute");
+      syncVolumeRailToFocusedRoom();
     }
   };
 })();

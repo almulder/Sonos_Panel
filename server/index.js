@@ -3,8 +3,8 @@
 // Run with: npm install && npm start
 // Then open http://localhost:3000
 
-const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 
@@ -16,6 +16,7 @@ const plexPlaylists = require('./plexPlaylists');
 const localPlaylists = require('./localPlaylists');
 const transcoder = require('./transcoder');
 const artProxy = require('./artProxy');
+const thumbs = require('./thumbs');
 const debugLog = require('./debugLog');
 
 const PORT = process.env.PORT || 3000;
@@ -114,8 +115,61 @@ function triggerSonosFastPoll(targetRoomNames) {
   });
 }
 
+// Four digits, which is what the keypad on the panel can enter.
+const PASSCODE = String(process.env.PASSCODE || '').trim();
+if (PASSCODE && !/^\d{4}$/.test(PASSCODE)) {
+  debugLog.warn('server', 'PASSCODE is not exactly 4 digits, so no code entered on the panel can match it. Change it in the container settings.');
+}
+
 const app = express();
+app.disable('x-powered-by');
+
+// A page of another website, open in a browser in the house, must not be
+// able to press buttons here. Browsers say where a request comes from;
+// scripts and home automation hubs don't send these headers and pass. A
+// request with a JSON body from another site never gets this far (the
+// browser asks permission first, which nobody here gives).
+function fromAnotherSite(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site) return site === 'cross-site';
+  const { origin } = req.headers;
+  if (!origin || req.is('application/json')) return false;
+  try {
+    const { host } = new URL(origin);
+    return host !== req.headers.host && host !== req.headers['x-forwarded-host'];
+  } catch (err) {
+    return true; // "null": a sandboxed page or a file
+  }
+}
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && fromAnotherSite(req)) {
+    return res.status(403).json({ error: 'Request from another website refused' });
+  }
+  return next();
+});
+
 app.use(express.json());
+
+// Lists of 200 songs are mostly the same words over and over; packed they
+// are about a tenth of the size, which a tablet on weak Wi-Fi notices.
+const GZIP_MIN_CHARS = 2048;
+app.use((req, res, next) => {
+  if (!/\bgzip\b/.test(req.headers['accept-encoding'] || '')) return next();
+  res.json = (body) => {
+    const text = JSON.stringify(body, artProxy.jsonReplacer);
+    res.type('json');
+    if (!text || text.length < GZIP_MIN_CHARS) return res.send(text);
+    zlib.gzip(text, { level: 4 }, (err, packed) => {
+      if (res.headersSent) return;
+      if (err) { res.send(text); return; }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.vary('Accept-Encoding');
+      res.send(packed);
+    });
+    return res;
+  };
+  return next();
+});
 // Every albumArtUrl in every JSON response that points at a speaker is
 // rewritten to /api/art?u=... here, at serialization time -- see
 // artProxy.jsonReplacer for why this happens on the way out rather than
@@ -135,10 +189,11 @@ app.set('json replacer', artProxy.jsonReplacer);
 // script at the top of index.html reads the path. No trailing slash, so
 // the page's relative css/ and js/ links still resolve from the root.
 app.get(['/phone', '/panel'], (req, res) => {
+  // These also match with a slash at the end, where those links don't work.
+  if (req.path.endsWith('/')) return res.redirect(301, req.path.replace(/\/+$/, ''));
   res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
 });
-app.get(['/phone/', '/panel/'], (req, res) => res.redirect(301, req.path.replace(/\/+$/, '')));
 
 app.use(express.static(path.join(__dirname, '..', 'public'), {
   etag: true,
@@ -177,10 +232,10 @@ function asyncHandler(fn) {
 // for a device mounted outside, "stay alive and log the problem" beats
 // "crash and require someone to go reboot it."
 process.on('unhandledRejection', (reason) => {
-  debugLog.error('server', `Unhandled rejection: ${(reason && reason.message) || reason}`);
+  debugLog.error('server', `Unhandled rejection: ${(reason && (reason.stack || reason.message)) || reason}`);
 });
 process.on('uncaughtException', (err) => {
-  debugLog.error('server', `Uncaught exception: ${err.message}`);
+  debugLog.error('server', `Uncaught exception: ${(err && err.stack) || err}`);
 });
 
 // Clean stop (docker stop / container update / Ctrl+C): unsubscribe from
@@ -193,7 +248,16 @@ async function gracefulExit(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   debugLog.info('server', `${signal} received, shutting down`);
-  await sonos.shutdown();
+  // Docker kills it after 10 s; a speaker that doesn't answer mustn't use
+  // that up before the database is closed.
+  await Promise.race([
+    sonos.shutdown().catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, 6000))
+  ]);
+  try {
+    const db = localScanner.getDatabase();
+    if (db) db.close();
+  } catch (err) { /* a scan is writing; the database copes */ }
   process.exit(0);
 }
 process.once('SIGTERM', () => gracefulExit('SIGTERM'));
@@ -207,7 +271,7 @@ app.get('/api/config', (req, res) => {
   res.json({
     version: PKG_VERSION,
     color: THEME_COLOR,
-    passcodeEnabled: Boolean(process.env.PASSCODE),
+    passcodeEnabled: Boolean(PASSCODE),
     sonosSystem: String(process.env.SONOS_SYSTEM || 's2').toLowerCase() === 's1' ? 's1' : 's2',
     screensaverTimeoutMs: SCREENSAVER_TIMEOUT_SECONDS * 1000,
     tabs: buildExtraTabs()
@@ -238,9 +302,12 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+// Answered from what the events and the 15 s poll last reported: asking every
+// speaker made each page load wait for the slowest one. ?fresh=1 asks anyway.
 app.get('/api/sonos/rooms', asyncHandler(async (req, res) => {
-  const rooms = await sonos.getRooms();
-  res.json({ rooms, mock: sonos.isMock() });
+  let rooms = req.query.fresh === '1' ? [] : sonos.getLastKnownRooms();
+  if (rooms.length === 0 && !sonos.isSearching()) rooms = await sonos.getRooms();
+  res.json({ rooms, mock: sonos.isMock(), searching: sonos.isSearching() });
 }));
 
 // The refresh button on the room list: re-check which speakers are in the
@@ -457,8 +524,8 @@ app.get('/api/sonos/room/:room/browse-container', asyncHandler(async (req, res) 
   // (playlist track lists) are unaffected. total lets the browsing UI
   // know whether there's another page worth offering.
   const start = parseInt(req.query.start, 10) || 0;
-  const { items, total } = await sonos.getContainerPage(req.params.room, containerId, start);
-  res.json({ items, total, start });
+  const { items, total, next } = await sonos.getContainerPage(req.params.room, containerId, start);
+  res.json({ items, total, start, next });
 }));
 
 // ---------------- Sonos Playlist management ----------------
@@ -506,7 +573,7 @@ app.get('/api/sonos/playlist-jobs', (req, res) => {
 });
 
 app.delete('/api/sonos/playlists/:id/track/:index', asyncHandler(async (req, res) => {
-  const result = await sonos.removeTrackFromPlaylist(req.params.id, parseInt(req.params.index, 10));
+  const result = await sonos.removeTrackFromPlaylist(req.params.id, parseInt(req.params.index, 10), (req.body && req.body.uri) || undefined);
   res.json(result);
 }));
 
@@ -518,8 +585,9 @@ app.post('/api/sonos/room/:room/save-queue', asyncHandler(async (req, res) => {
   for (let start = 0; ;) {
     const q = await sonos.getQueue(req.params.room, start);
     items.push(...(q.items || []).filter((t) => t.uri));
-    start += (q.items || []).length;
-    if (!q.items || q.items.length === 0 || start >= (q.total || 0)) break;
+    const next = q.next || start + (q.items || []).length;
+    if (next <= start || next >= (q.total || 0)) break;
+    start = next;
   }
   const playlist = localPlaylists.create(title);
   const result = localPlaylists.addItems(playlist.id, items);
@@ -569,13 +637,15 @@ app.post('/api/playlists/:id/add', asyncHandler(async (req, res) => {
       result = localPlaylists.addFromPlexPlaylist(req.params.id, cid.split(sep)[1]);
     } else if (cid.startsWith(`L:LOCALPLAYLIST${sep}`)) {
       result = localPlaylists.addFromLocalPlaylist(req.params.id, cid);
+    } else if (localBrowse.selectionFor(cid)) {
+      result = localPlaylists.addFromLibrary(req.params.id, localBrowse.selectionFor(cid));
     } else if (cid.startsWith('L:')) {
       const flat = localBrowse.flattenContainerId(cid);
       const items = [];
       for (let start = 0; ;) {
         const pg = await localBrowse.browsePage(flat, start, 200);
         items.push(...pg.items.filter((t) => !t.browsable && t.uri));
-        start += pg.items.length;
+        start += pg.returned || pg.items.length;
         if (pg.items.length === 0 || start >= (pg.total || 0)) break;
       }
       result = localPlaylists.addItems(req.params.id, items);
@@ -593,7 +663,7 @@ app.post('/api/playlists/:id/add', asyncHandler(async (req, res) => {
 }));
 
 app.delete('/api/playlists/:id/track/:index', asyncHandler(async (req, res) => {
-  res.json(localPlaylists.removeAt(req.params.id, req.params.index));
+  res.json(localPlaylists.removeAt(req.params.id, req.params.index, req.body && req.body.entry));
 }));
 
 app.get('/api/sonos/room/:room/music-library', asyncHandler(async (req, res) => {
@@ -605,13 +675,29 @@ app.get('/api/sonos/linein-rooms', asyncHandler(async (req, res) => {
   res.json({ rooms });
 }));
 
-// Passcode verification -- the code lives only in the PASSCODE
-// container variable; wrong attempts answer slowly to blunt guessing.
+// Passcode verification -- the code lives only in the PASSCODE container
+// variable. It keeps guests from changing things by accident, and is checked
+// on the panel's screens only. Five wrong codes from one device make it wait
+// a minute.
+const PASSCODE_TRIES = 5;
+const PASSCODE_WAIT_MS = 60 * 1000;
+const passcodeMisses = new Map(); // address -> { count, until }
 app.post('/api/panel/verify-passcode', (req, res) => {
-  const expected = String(process.env.PASSCODE || '');
-  const code = String((req.body && req.body.code) || '');
-  if (!expected || code === expected) return res.json({ ok: true });
-  setTimeout(() => res.json({ ok: false }), 400);
+  const code = String((req.body && req.body.code) || '').trim();
+  if (!PASSCODE) return res.json({ ok: true });
+  const who = req.ip;
+  const now = Date.now();
+  passcodeMisses.forEach((m, key) => { if (m.until <= now) passcodeMisses.delete(key); });
+  const miss = passcodeMisses.get(who) || { count: 0, until: 0 };
+  if (miss.count >= PASSCODE_TRIES) {
+    return res.status(429).json({ ok: false, retryAfterSeconds: Math.ceil((miss.until - now) / 1000) });
+  }
+  if (code === PASSCODE) {
+    passcodeMisses.delete(who);
+    return res.json({ ok: true });
+  }
+  passcodeMisses.set(who, { count: miss.count + 1, until: now + PASSCODE_WAIT_MS });
+  return setTimeout(() => res.json({ ok: false }), 400);
 });
 
 app.post('/api/sonos/room/:room/play-item', asyncHandler(async (req, res) => {
@@ -712,7 +798,7 @@ app.get('/api/sonos/room/:room/queue', asyncHandler(async (req, res) => {
 
 // Add to queue: single track {uri, metadata} or a whole container
 // {containerId} -- local L: albums, Sonos playlists, library albums all
-// work, capped at 500 tracks. mode: 'now' (insert after current + jump,
+// work, up to what a speaker's queue holds. mode: 'now' (insert after current + jump,
 // keeps the rest of the queue), 'next', or 'end' (default).
 app.post('/api/sonos/room/:room/queue/add', asyncHandler(async (req, res) => {
   const { mode, uri, metadata, containerId } = req.body;
@@ -727,7 +813,7 @@ app.post('/api/sonos/room/:room/queue/add', asyncHandler(async (req, res) => {
 app.post('/api/sonos/room/:room/queue/remove', asyncHandler(async (req, res) => {
   const trackNo = parseInt(req.body.trackNo, 10);
   if (!trackNo || trackNo < 1) return res.status(400).json({ error: 'trackNo (1-based) required' });
-  await sonos.removeQueueTrack(req.params.room, trackNo);
+  await sonos.removeQueueTrack(req.params.room, trackNo, req.body.uri);
   res.json({ ok: true });
 }));
 
@@ -735,7 +821,7 @@ app.post('/api/sonos/room/:room/queue/move', asyncHandler(async (req, res) => {
   const from = parseInt(req.body.from, 10);
   const insertBefore = parseInt(req.body.insertBefore, 10);
   if (!from || !insertBefore) return res.status(400).json({ error: 'from and insertBefore (1-based) required' });
-  await sonos.moveQueueTrack(req.params.room, from, insertBefore);
+  await sonos.moveQueueTrack(req.params.room, from, insertBefore, req.body.uri);
   res.json({ ok: true });
 }));
 
@@ -747,7 +833,7 @@ app.post('/api/sonos/room/:room/queue/clear', asyncHandler(async (req, res) => {
 app.post('/api/sonos/room/:room/queue/jump', asyncHandler(async (req, res) => {
   const trackNo = parseInt(req.body.trackNo, 10);
   if (!trackNo || trackNo < 1) return res.status(400).json({ error: 'trackNo (1-based) required' });
-  await sonos.jumpToQueueTrack(req.params.room, trackNo);
+  await sonos.jumpToQueueTrack(req.params.room, trackNo, req.body.uri);
   triggerSonosFastPoll([req.params.room]);
   res.json({ ok: true });
 }));
@@ -759,12 +845,9 @@ app.post('/api/sonos/room/:room/group-volume/snapshot', asyncHandler(async (req,
   res.json({ ok: true });
 }));
 
-// ---------------- Local Music Library (Phase 1: streaming) ----------------
-// See server/localLibrary.js for the why. These four routes are the
-// hardware-verification harness: prove real speakers will play, seek,
-// and chain tracks served from here BEFORE building the scanner/index/
-// browse UI on top. The /api/local/* shapes may still change; /stream/
-// is intended to be the stable, permanent audio URL format.
+// ---------------- Local Music Library ----------------
+// See server/localLibrary.js for the why. /stream/ is the permanent audio
+// address format: speaker queues and Sonos playlists keep it for years.
 
 app.get('/api/local/status', (req, res) => {
   const enabled = localLibrary.isEnabled();
@@ -773,7 +856,6 @@ app.get('/api/local/status', (req, res) => {
     musicDir: localLibrary.MUSIC_DIR,
     streamBase: enabled ? localLibrary.getPublicBaseUrl() : null,
     publicBaseUrlSource: process.env.PUBLIC_BASE_URL ? 'env' : 'auto-detect',
-    phase: 3,
     scanner: localScanner.getStatus(),
     plex: plexPlaylists.getStatus(),
     transcode: transcoder.getStatus()
@@ -816,17 +898,6 @@ app.get('/api/local/incompatible', (req, res) => {
     return res.status(503).json({ error: 'Library index is not available' });
   }
   res.json({ files: localScanner.getIncompatibleList() });
-});
-
-// Browse the raw folder tree -- lets you find test file paths without
-// shelling into the container. ?dir= is relative to the music root.
-app.get('/api/local/ls', (req, res) => {
-  if (!localLibrary.isEnabled()) {
-    return res.status(503).json({ error: 'Local Music Library is not enabled (no Music Path mounted)' });
-  }
-  const listing = localLibrary.listDir(req.query.dir || '');
-  if (!listing) return res.status(404).json({ error: 'Folder not found (or path not allowed)' });
-  res.json(listing);
 });
 
 // The actual audio endpoint the SPEAKERS fetch from. res.sendFile
@@ -937,21 +1008,38 @@ app.get('/transcode/*', asyncHandler(async (req, res) => {
 
 // Extracted embedded covers, cached by the scanner under appdata.
 // Filenames are strictly <sha1>.<ext>, validated here, so there is no
-// path to traverse. Effectively immutable (the hash is the album
-// folder), hence the long cache lifetime.
+// path to traverse.
 app.get('/art/embedded/:file', (req, res) => {
   const file = req.params.file;
   if (!/^[a-f0-9]{40}\.(jpg|jpeg|png|gif|webp)$/.test(file)) {
     return res.status(404).json({ error: 'Not found' });
   }
   const abs = path.join(process.env.DATA_DIR || path.join(__dirname, '..', 'data'), 'artcache', file);
-  res.sendFile(abs, {
-    dotfiles: 'deny',
-    headers: { 'Cache-Control': 'public, max-age=604800' }
-  }, (err) => {
-    if (err && !res.headersSent) res.status(404).end();
-  });
+  return sendPicture(req, res, abs);
 });
+
+// Kept by the browser for an hour, then checked (a few bytes when nothing
+// changed): the name stays the same when an album gets another cover.
+// ?w=160 sends a small copy, see thumbs.js.
+async function sendPicture(req, res, abs, type) {
+  const small = await thumbs.forFile(abs, thumbs.widthOf(req.query));
+  const headers = { 'Cache-Control': 'public, max-age=3600' };
+  if (type && !small) headers['Content-Type'] = type;
+  // The library may have dot-folders in its own path; what may be asked for
+  // was checked by the caller.
+  res.sendFile(small || abs, { dotfiles: 'allow', headers }, (err) => {
+    if (err && !res.headersSent) {
+      if (small) {
+        thumbs.forget(small);
+        if (type) res.setHeader('Content-Type', type); else res.removeHeader('Content-Type');
+        res.sendFile(abs, { dotfiles: 'allow' }, (e) => { if (e && !res.headersSent) res.status(404).end(); });
+        return;
+      }
+      res.removeHeader('Cache-Control');
+      res.status(err.statusCode === 404 || err.code === 'ENOENT' ? 404 : 500).end();
+    }
+  });
+}
 
 // Album art endpoint -- same path rules as /stream/ but images only,
 // so the two routes can't be used to reach each other's file types.
@@ -964,17 +1052,7 @@ app.get('/art/*', (req, res) => {
   if (!abs || !localLibrary.isImageFile(abs)) {
     return res.status(404).json({ error: 'Not found' });
   }
-  res.sendFile(abs, {
-    dotfiles: 'deny',
-    headers: {
-      'Content-Type': localLibrary.imageContentTypeFor(abs),
-      'Cache-Control': 'public, max-age=86400'
-    }
-  }, (err) => {
-    if (err && !res.headersSent) {
-      res.status(err.statusCode === 404 || err.code === 'ENOENT' ? 404 : 500).end();
-    }
-  });
+  return sendPicture(req, res, abs, localLibrary.imageContentTypeFor(abs));
 });
 
 // Speaker album art, proxied and cached (see artProxy.js). Only known
@@ -982,64 +1060,18 @@ app.get('/art/*', (req, res) => {
 app.get('/api/art', (req, res) => { artProxy.handleRequest(req, res); });
 app.get('/api/art-stats', (req, res) => res.json(artProxy.getStats()));
 
-// Diagnostic: what does the SPEAKER say about the current session?
-// Queue mode vs direct URI, transport state, and -- the key field --
-// which transport actions the speaker will accept right now.
-app.get('/api/local/room/:room/debug-transport', asyncHandler(async (req, res) => {
-  res.json(await sonos.getTransportDebug(req.params.room));
-}));
-
-// TEST HARNESS: queue one or more local files on a room and play them.
-// Body: { "paths": ["Artist/Album/01 Song.flac", ...] } -- paths
-// relative to the music root. Builds full HTTP URIs + DIDL metadata and
-// runs the same flush -> queue -> selectQueue -> play sequence the
-// playlist playback path already uses, so what this verifies is exactly
-// what the real feature will do. NOTE: replaces the room's current
-// queue, deliberately -- it's a test endpoint, not the final UX.
-app.post('/api/local/room/:room/test-play', asyncHandler(async (req, res) => {
-  if (!localLibrary.isEnabled()) {
-    return res.status(503).json({ error: 'Local Music Library is not enabled' });
-  }
-  const paths = Array.isArray(req.body.paths) ? req.body.paths : [];
-  if (paths.length === 0 || paths.length > 50) {
-    return res.status(400).json({ error: 'Provide 1-50 relative file paths in "paths"' });
-  }
-  if (!localLibrary.getPublicBaseUrl()) {
-    return res.status(500).json({ error: 'No stream base URL -- set PUBLIC_BASE_URL' });
-  }
-  const tracks = [];
-  for (const rel of paths) {
-    const abs = localLibrary.resolveSafe(rel);
-    if (!abs || !localLibrary.isAudioFile(abs) || !fs.existsSync(abs)) {
-      return res.status(400).json({ error: `Not a playable file under the music root: ${rel}` });
-    }
-    const durationSeconds = await localLibrary.getTrackDurationSeconds(abs);
-    tracks.push({ uri: localLibrary.buildStreamUri(rel), durationSeconds, ...localLibrary.describeTrack(rel) });
-  }
-  await sonos.playTracksAsQueue(req.params.room, tracks);
-  triggerSonosFastPoll([req.params.room]);
-  res.json({ ok: true, queued: tracks.map((t) => ({ title: t.title, uri: t.uri })) });
-}));
-
 // ---------------- Boot ----------------
 
 async function main() {
-  debugLog.info('server', 'Initializing Sonos...');
-  await sonos.init();
   artProxy.configure({
     hostsProvider: sonos.getDeviceHosts,
     dataDir: process.env.DATA_DIR || path.join(__dirname, '..', 'data')
   });
-  // Background art warm-up, after the favorites/playlists metadata
-  // warm-up it reads from. Low priority and two at a time on one
-  // speaker; anything a screen asks for meanwhile jumps the queue.
-  sonos.getWarmArtUrls()
-    .then((urls) => artProxy.warm(urls))
-    .catch((err) => debugLog.warn('art', `Art warm-up failed: ${err.message}`));
   localLibrary.logStartupState();
   // Before the scanner: whether ffmpeg is there decides which files it
   // indexes.
   if (localLibrary.isEnabled()) transcoder.init();
+  thumbs.init();
   // Plex playlists are matched against the index. The startup scan and a
   // manual one (Sources refresh) re-sync them -- that's also how the first
   // sync after boot happens. A scheduled scan doesn't (v0.24.3); if it
@@ -1058,30 +1090,63 @@ async function main() {
         // had already added stay, so the library counts as changed.
         const last = progress.failed ? { reason: progress.reason } : (progress.lastScan || {});
         if (progress.failed || (last.tracksAdded || 0) + (last.tracksRemoved || 0) > 0) plexPlaylists.markLibraryChanged();
-        if (last.reason !== 'scheduled') {
+        // A failed scan is no reason to read the playlists again, except
+        // after a start, when they haven't been read yet.
+        if (last.reason !== 'scheduled' && (!progress.failed || last.reason === 'startup')) {
           plexPlaylists.sync(last.reason ? `after ${last.reason} scan` : 'after scan').catch(() => {});
         }
       }
     }
   });
   plexPlaylists.init(scannerReady ? localScanner.getDatabase() : null);
+  plexPlaylists.onSynced((result) => { if (result.changed) localScanner.bumpLibraryVersion(); });
   localPlaylists.init(scannerReady ? localScanner.getDatabase() : null, {
     trackItem: localBrowse.trackItem,
-    artUrl: localBrowse.artUrl
+    artUrl: localBrowse.artUrl,
+    libraryVersion: localScanner.getLibraryVersion
   });
 
   const server = app.listen(PORT, () => {
     debugLog.info('server', `Sonos Panel v${PKG_VERSION} listening on http://localhost:${PORT}`);
-    debugLog.info('server', `Sonos mock mode: ${sonos.isMock()}`);
+  });
+  server.on('error', (err) => {
+    debugLog.error('server', err.code === 'EADDRINUSE'
+      ? `Port ${PORT} is already used by something else. Set PORT to a free one.`
+      : `The web server can't start: ${err.message}`);
+    process.exit(1);
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    verifyClient: ({ req }) => req.headers['sec-fetch-site'] !== 'cross-site'
+  });
+  wss.on('error', () => {}); // the web server's own errors, handled above
 
   let lastInUseJson = null;
+  const statusNow = () => ({ sonosMock: sonos.isMock(), sonosSearching: sonos.isSearching() });
   wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'hello', sonosMock: sonos.isMock(), version: PKG_VERSION }));
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
+    ws.on('error', () => {}); // a dropped connection; 'close' follows
+    ws.send(JSON.stringify({ type: 'hello', ...statusNow(), version: PKG_VERSION }));
+    // The rooms straight away, so a screen that was cut off is right again
+    // without waiting for the next change.
+    const rooms = sonos.getLastKnownRooms();
+    if (rooms.length > 0) ws.send(JSON.stringify({ type: 'sonos:rooms', rooms }));
     if (lastInUseJson) ws.send(JSON.stringify({ type: 'sonos:sources-inuse', items: JSON.parse(lastInUseJson) }));
   });
+
+  // Something to hear every 15 s, so a screen can tell a quiet house from a
+  // dead connection. Screens that went away without a word are dropped.
+  setInterval(() => {
+    broadcast({ type: 'heartbeat' });
+    wss.clients.forEach((ws) => {
+      if (!ws.isAlive) { ws.terminate(); return; }
+      ws.isAlive = false;
+      ws.ping();
+    });
+  }, 15000);
 
   // Which music sources (service / account / favorite) are being played
   // right now. Pushed to every open screen only when it CHANGES, so the
@@ -1139,11 +1204,17 @@ async function main() {
   function broadcastScan(progress) {
     broadcast({ type: 'local:scan', ...progress });
   }
-  // Startup rescan, per spec: every container boot re-syncs the index
-  // with the folder. Incremental (unchanged files are stat-and-skip),
-  // so on an already-indexed library this is quick. Runs AFTER the
-  // server is listening so the panel is usable immediately.
-  if (scannerReady) localScanner.startScan('startup');
+  // Startup rescan: every start brings the index up to date with the folder,
+  // unless a scan has only just finished (see shouldScanAtStartup). The Plex
+  // playlists are read once either way: after the scan, or right now.
+  if (scannerReady) {
+    if (localScanner.shouldScanAtStartup()) {
+      localScanner.startScan('startup');
+    } else {
+      debugLog.info('scanner', 'The library was scanned less than 6 hours ago -- no scan at this start');
+      if (plexPlaylists.isEnabled()) plexPlaylists.sync('startup').catch(() => {});
+    }
+  }
 
   // Live change events -> clients: queue edits (from anywhere,
   // including the phone app) and favorites/playlists changes.
@@ -1178,7 +1249,9 @@ async function main() {
   const nowPlayingPushTimers = new Map(); // room -> { timer, firstAt }
   async function pushNowPlaying(room) {
     nowPlayingPushTimers.delete(room);
-    if (wss.clients.size === 0) return; // nobody to tell; skip the speaker round trip
+    // Nobody to tell: skip the speaker round trip. Except when some songs
+    // need converting -- this lookup is also what gets the next ones ready.
+    if (wss.clients.size === 0 && !localScanner.getStatus().counts?.transcoded) return;
     let track;
     if (sonos.coordinatorNameFor(room) === room) {
       try {
@@ -1242,7 +1315,6 @@ async function main() {
     return fullPollInFlight;
   }
   setInterval(() => runFullPoll('full poll'), POLL_INTERVAL_MS);
-  runFullPoll('startup poll');
 
   runConfirmPoll = async (targets) => {
     if (!targets) return runFullPoll('confirming full poll');
@@ -1253,9 +1325,29 @@ async function main() {
       debugLog.warn('server', `confirming poll (sonos) error: ${err.message}`);
     }
   };
+
+  // The speakers are looked for while the panel is already up; songs that
+  // are playing from here keep getting their data meanwhile. Also called
+  // when speakers turn up later, after a power cut.
+  const speakersKnown = () => {
+    broadcast({ type: 'sonos:status', ...statusNow() });
+    runFullPoll('startup poll');
+    // Background art warm-up, after the favorites/playlists metadata
+    // warm-up it reads from. Low priority and two at a time on one
+    // speaker; anything a screen asks for meanwhile jumps the queue.
+    if (!sonos.isMock()) {
+      sonos.getWarmArtUrls()
+        .then((urls) => artProxy.warm(urls))
+        .catch((err) => debugLog.warn('art', `Art warm-up failed: ${err.message}`));
+    }
+  };
+  sonos.onSpeakersFound(speakersKnown);
+  debugLog.info('server', 'Looking for the Sonos speakers...');
+  await sonos.init();
+  if (sonos.isMock()) speakersKnown(); // demo rooms
 }
 
 main().catch((err) => {
-  debugLog.error('server', `Fatal startup error: ${err.message}`);
+  debugLog.error('server', `Fatal startup error: ${err.stack || err.message}`);
   process.exit(1);
 });

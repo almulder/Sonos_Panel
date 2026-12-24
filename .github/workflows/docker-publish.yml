@@ -8,6 +8,11 @@ on:
     tags: ['v*']
   workflow_dispatch: {}
 
+# Two pushes shortly after each other: only the newer one is published.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
@@ -45,8 +50,39 @@ jobs:
             type=ref,event=tag
             type=sha,prefix=
 
+      # Building for ARM on GitHub's Intel machines.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      # Nothing is published unless the image starts, answers, and its
+      # native parts (SQLite, ffmpeg) work.
+      - name: Build for the check
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          load: true
+          tags: panel-check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check that it starts
+        run: |
+          docker run -d --name check -e SONOS_DEMO=1 -p 3000:3000 panel-check
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:3000/api/config && break
+            sleep 1
+          done
+          curl -fsS http://localhost:3000/ | grep -q 'js/app.js'
+          curl -fsS http://localhost:3000/api/sonos/rooms | grep -q '"rooms"'
+          docker exec check node -e "new (require('better-sqlite3'))(':memory:').prepare('SELECT 1').get()"
+          docker exec check ffmpeg -hide_banner -version | head -1
+
+      - name: What it logged
+        if: always()
+        run: docker logs check || true
 
       - name: Build and push
         uses: docker/build-push-action@v5
@@ -56,3 +92,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

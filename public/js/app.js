@@ -26,15 +26,15 @@
 
   sonosFullscreenBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    enterFullscreen();
+    if (appEl.classList.contains('is-fullscreen')) exitFullscreen(); else enterFullscreen();
   });
 
   // Any tap inside the stage while fullscreen is active exits, unless
-  // it landed on an actual control (transport buttons) -- those need to
+  // it landed on an actual control (any button) -- those need to
   // keep working normally without also kicking you out of fullscreen.
   sonosSonostop.addEventListener('click', (e) => {
     if (!appEl.classList.contains('is-fullscreen')) return;
-    if (e.target.closest('.transport__btn')) return;
+    if (e.target.closest('button')) return;
     exitFullscreen();
   });
 
@@ -43,29 +43,31 @@
   // nothing extra is needed here beyond wiring the rail's own
   // change/mute events through to it.
 
-  VolumeRail.onDragStart(() => {
-    // Lock in group member volume ratios before the drag's stream of
-    // SetGroupVolume calls -- balance survives a trip to zero. Server
-    // no-ops harmlessly for ungrouped rooms.
-    const room = SonosView.getFocusedRoom && SonosView.getFocusedRoom();
-    if (!room) return;
-    fetch(`/api/sonos/room/${encodeURIComponent(room)}/group-volume/snapshot`, { method: 'POST' })
-      .catch(() => {});
-  });
-  VolumeRail.onChange(async (value) => {
-    await SonosView.setFocusedRoomVolume(value);
-  });
-
-  VolumeRail.onMute(async (muted) => {
-    await SonosView.setFocusedRoomMute(muted);
-  });
+  VolumeRail.onDragStart(() => SonosView.snapshotGroupVolume());
+  VolumeRail.onChange((value) => SonosView.setFocusedRoomVolume(value));
+  VolumeRail.onMute((muted) => SonosView.setFocusedRoomMute(muted));
 
   // ---------------- New-version banner ----------------
   // The server reports its version each time a screen (re)connects. A
-  // container update drops every socket, so an already-open screen sees
-  // the new number on reconnect and offers a reload. Never reloads by
-  // itself -- that could wipe what someone is in the middle of.
+  // container update or a changed setting restarts it, so an already-open
+  // screen notices on reconnect and offers a reload. In use, it never
+  // reloads by itself -- that could wipe what someone is in the middle of;
+  // when the screensaver is about to start nobody is, and it does.
   let firstSeenVersion = null;
+  let updatePending = false;
+
+  // Same effect as Shift+F5: re-download every file the page uses
+  // (bypassing the browser cache), then reload.
+  async function reloadFresh() {
+    if (!(await window.serverIsUp())) return false;
+    try {
+      const urls = [window.location.href, ...[...document.querySelectorAll('script[src], link[href]')]
+        .map((el) => el.src || el.href)];
+      await Promise.all(urls.map((u) => fetch(u, { cache: 'reload' }).catch(() => {})));
+    } catch (err) { /* reload anyway */ }
+    window.location.reload();
+    return true;
+  }
 
   function showUpdateBanner(version) {
     if (document.getElementById('updateBanner')) return;
@@ -73,41 +75,72 @@
     bar.id = 'updateBanner';
     bar.className = 'update-banner';
     bar.type = 'button';
-    bar.textContent = `A new version (v${version}) is available \u2014 tap to reload`;
+    const text = version
+      ? `A new version (v${version}) is available \u2014 tap to reload`
+      : 'The panel settings were changed \u2014 tap to reload';
+    bar.textContent = text;
     bar.addEventListener('click', async () => {
       bar.textContent = 'Reloading\u2026';
-      // Same effect as Shift+F5: re-download every file the page uses
-      // (bypassing the browser cache), then reload.
-      try {
-        const urls = [window.location.href, ...[...document.querySelectorAll('script[src], link[href]')]
-          .map((el) => el.src || el.href)];
-        await Promise.all(urls.map((u) => fetch(u, { cache: 'reload' }).catch(() => {})));
-      } catch (err) { /* reload anyway */ }
-      window.location.reload();
+      if (await reloadFresh()) return;
+      bar.textContent = "The server isn't answering yet \u2014 try again in a moment";
+      setTimeout(() => { bar.textContent = text; }, 4000);
     });
     document.body.appendChild(bar);
   }
 
-  function handleHelloVersion(version) {
+  async function handleHelloVersion(version) {
     if (!version) return;
     if (firstSeenVersion === null) firstSeenVersion = version;
-    else if (version !== firstSeenVersion) showUpdateBanner(version);
+    const isNew = version !== firstSeenVersion;
+    // Always asked: this also switches the passcode on or off on a screen
+    // that was already open, or that couldn't read the settings when it loaded.
+    const changed = await AppConfig.changed();
+    if (!isNew && !changed) return;
+    updatePending = true;
+    showUpdateBanner(isNew ? version : null);
   }
 
   // ---------------- WebSocket live updates ----------------
 
+  // The server says something at least every 15 s. Silence for much longer
+  // means the connection is dead without either side having noticed (Wi-Fi
+  // roaming, a tablet that slept), so it's dropped and made again.
+  const SILENCE_MS = 40 * 1000;
+  let socket = null;
+  let lastMessageAt = 0;
+  let reconnectTimer = null;
+  let connectedBefore = false;
+
   function connectSocket() {
+    clearTimeout(reconnectTimer);
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
+    socket = ws;
+    lastMessageAt = Date.now();
 
     ws.addEventListener('close', () => {
-      setTimeout(connectSocket, 2000);
+      if (socket !== ws) return;
+      socket = null;
+      reconnectTimer = setTimeout(connectSocket, 2000);
+    });
+
+    ws.addEventListener('open', () => {
+      // Whatever happened while it was away was missed: look again.
+      if (connectedBefore) SonosView.resync();
+      if (connectedBefore && window.QueuePanel) window.QueuePanel.refreshIfOpen();
+      connectedBefore = true;
     });
 
     ws.addEventListener('message', (event) => {
-      const msg = JSON.parse(event.data);
+      if (socket !== ws) return;
+      lastMessageAt = Date.now();
+      let msg;
+      try { msg = JSON.parse(event.data); } catch (err) { return; }
       if (msg.type === 'hello') {
         handleHelloVersion(msg.version);
+        SonosView.setSpeakerStatus(msg.sonosMock, msg.sonosSearching);
+      } else if (msg.type === 'sonos:status') {
+        SonosView.setSpeakerStatus(msg.sonosMock, msg.sonosSearching);
       } else if (msg.type === 'sonos:rooms') {
         SonosView.refreshFromSocket(msg.rooms);
       } else if (msg.type === 'sonos:nowplaying-changed') {
@@ -116,30 +149,54 @@
       } else if (msg.type === 'sonos:sources-inuse') {
         SonosView.handleSourcesInUse(msg.items);
       } else if (msg.type === 'sonos:groupvolume-changed') {
-        SonosView.handleGroupVolumeChanged(msg.room, msg.volume);
+        SonosView.handleGroupVolumeChanged(msg.room, msg.volume, msg.muted);
       } else if (msg.type === 'queue:changed') {
         if (window.QueuePanel) window.QueuePanel.handleQueueChanged(msg.room);
+      } else if (msg.type === 'library:changed') {
+        SonosView.handleLibraryChanged();
       }
     });
   }
+
+  function dropIfSilent(limitMs) {
+    if (!socket || Date.now() - lastMessageAt < limitMs) return;
+    const dead = socket;
+    socket = null;
+    try { dead.close(); } catch (err) { /* already */ }
+    connectSocket();
+  }
+  setInterval(() => { if (!document.hidden) dropIfSilent(SILENCE_MS); }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) dropIfSilent(20000);
+  });
 
   // ---------------- Boot ----------------
 
   async function init() {
     const config = await AppConfig.load();
     Theme.apply(config.color);
+    window.PasscodeLock.setEnabled(config.passcodeEnabled);
     Tabs.init(config.tabs, config.color);
     RefreshControls.init({
       onSpeakersDone: (rooms) => SonosView.refreshFromSocket(rooms),
-      onSourcesDone: () => SonosView.reloadSources()
+      onSourcesDone: () => SonosView.handleLibraryChanged()
     });
 
-    await SonosView.init();
-    RefreshControls.showPendingResult();
+    // The live connection first: whatever goes wrong while loading, the
+    // rooms come in over it and the page fills itself.
     connectSocket();
+    RefreshControls.showPendingResult();
     // A phone turns its own screen off; the bouncing-art screensaver is
     // for the always-on wall panel.
-    if (!(window.PhoneLayout && PhoneLayout.isPhone)) Screensaver.init(config.screensaverTimeoutMs);
+    if (!(window.PhoneLayout && PhoneLayout.isPhone)) {
+      Screensaver.init(config.screensaverTimeoutMs, () => {
+        if (!updatePending) return false;
+        updatePending = false; // one try; the bar stays for the next person
+        reloadFresh();
+        return false;
+      });
+    }
+    await SonosView.init();
   }
 
   init();

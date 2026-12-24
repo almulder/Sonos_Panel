@@ -70,8 +70,8 @@ function available() {
 // Bucket normalization (v0.10.0): leading articles are stripped and
 // diacritics folded so "The Beatles" buckets under B and "Éxito" under
 // E instead of '#'. Applied via small in-memory indexes for artists /
-// albums / genres / composers (a few thousand entries each), memoized
-// against COUNT+MAX(mtime) so retags invalidate them. Songs (160k
+// albums / genres / composers (a few thousand entries each), kept until
+// the library changes. Songs (160k
 // rows) stay SQL-side with article-stripping only.
 // ---------------------------------------------------------------------
 function stripArticles(str) {
@@ -90,28 +90,51 @@ function sortKey(str) {
 function splitValues(joined) {
   return String(joined || '').split(/;\s*/).map((v) => v.trim()).filter(Boolean);
 }
+// For searching: case and accents don't matter.
+function fold(str) {
+  return foldDiacritics(String(str || '')).toLowerCase();
+}
 
-const memo = { key: null, data: {} };
+// Everything worked out from the index is kept until the scanner says the
+// library changed. `memo` holds the few big lists there is one of each of;
+// `recent` the last lists and counts asked for, oldest dropped first.
+const memo = { version: null, data: {} };
+const recent = new Map();
+const RECENT_MAX = 60;
+function checkVersion() {
+  const version = localScanner.getLibraryVersion();
+  if (memo.version === version) return;
+  memo.version = version;
+  memo.data = {};
+  recent.clear();
+}
 function memoIndex(name, build) {
-  const row = prep('SELECT COUNT(*) AS c, COALESCE(MAX(mtime_ms), 0) AS m FROM tracks').get();
-  const key = `${row.c}:${row.m}`;
-  if (memo.key !== key) { memo.key = key; memo.data = {}; }
+  checkVersion();
   if (!memo.data[name]) memo.data[name] = build();
   return memo.data[name];
+}
+function memoRecent(key, build) {
+  checkVersion();
+  let value = recent.get(key);
+  recent.delete(key);
+  if (value === undefined) value = build();
+  recent.set(key, value);
+  if (recent.size > RECENT_MAX) recent.delete(recent.keys().next().value);
+  return value;
 }
 
 function artistIndex() {
   return memoIndex('artists', () => prep(
     "SELECT COALESCE(album_artist, '') AS name, MAX(art) AS art FROM tracks GROUP BY COALESCE(album_artist, '')"
   ).all()
-    .map((r) => ({ name: r.name, art: r.art, letter: bucketLetter(r.name), key: sortKey(r.name) }))
+    .map((r) => ({ name: r.name, art: r.art, letter: bucketLetter(r.name), key: sortKey(r.name), fold: fold(r.name) }))
     .sort((a, b) => a.key.localeCompare(b.key)));
 }
 function albumIndex() {
   return memoIndex('albums', () => prep(
     "SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art FROM tracks GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')"
   ).all()
-    .map((r) => ({ artist: r.artist, album: r.album, art: r.art, letter: bucketLetter(r.album), key: sortKey(r.album) }))
+    .map((r) => ({ artist: r.artist, album: r.album, art: r.art, letter: bucketLetter(r.album), key: sortKey(r.album), fold: fold(r.album) }))
     .sort((a, b) => a.key.localeCompare(b.key)));
 }
 // Multi-value tags ("Lennon; McCartney", "Electronic; Ambient") fold
@@ -120,22 +143,27 @@ function splitIndex(column) {
   return memoIndex(`split:${column}`, () => {
     const map = new Map();
     for (const r of prep(`SELECT ${column} AS v, COUNT(*) AS n FROM tracks WHERE ${column} IS NOT NULL AND ${column} <> '' GROUP BY ${column}`).all()) {
-      for (const val of splitValues(r.v)) {
-        map.set(val, (map.get(val) || 0) + r.n);
+      for (const val of new Set(splitValues(r.v))) {
+        const entry = map.get(val) || { count: 0, tags: [] };
+        entry.count += r.n;
+        entry.tags.push(r.v);
+        map.set(val, entry);
       }
     }
     return [...map.entries()]
-      .map(([name, count]) => ({ name, count, letter: bucketLetter(name), key: sortKey(name) }))
+      .map(([name, { count, tags }]) => ({ name, count, tags, letter: bucketLetter(name), key: sortKey(name) }))
       .sort((a, b) => a.key.localeCompare(b.key));
   });
 }
-// SQL fragment matching a single value inside a joined multi-value
-// column ('X', 'X; ...', '...; X', '...; X; ...').
+// SQL for "has this value among its genres / composers": the tags, exactly as
+// they are in the files, that contain it. Those can be looked up in the
+// column's index, where the text search used before read every song.
 function splitMatch(column) {
-  return `(${column} = ? OR ${column} LIKE ? || '; %' OR ${column} LIKE '%; ' || ? OR ${column} LIKE '%; ' || ? || '; %')`;
+  return `${column} IN (SELECT value FROM json_each(?))`;
 }
-function splitMatchParams(value) {
-  return [value, value, value, value];
+function splitMatchParams(column, value) {
+  const entry = splitIndex(column).find((e) => e.name === value);
+  return [JSON.stringify(entry ? entry.tags : [])];
 }
 
 // Article-stripped first letter for SQL-side track bucketing.
@@ -161,31 +189,86 @@ function flattenContainerId(containerId) {
   return containerId;
 }
 
-// "Shuffle this artist / genre": up to `limit` of its songs, drawn at
-// random from all of them in one query.
-function wholeSelection(containerId) {
+const TRACK_COLUMNS = 'path, title, artist, album, duration_s, mime, art, transcode';
+const ALBUM_ORDER = 'disc_no IS NULL, disc_no, track_no IS NULL, track_no, title COLLATE NOCASE';
+const UNDER_FOLDER = "path >= ? || '/' AND path < ? || '0'"; // '0' comes right after '/'
+
+// The songs of a container as a condition on `tracks`, or null when it isn't
+// that kind of container.
+function selectionFor(containerId) {
   const parsed = parseId(flattenContainerId(containerId));
   if (!parsed || !parsed.args) return null;
-  if (parsed.cat === 'ARTISTTRACKS') return { where: "COALESCE(album_artist, '') = ?", params: [parsed.args[0]] };
-  if (parsed.cat === 'GENRETRACKS') return { where: splitMatch('genre'), params: splitMatchParams(parsed.args[0]) };
-  return null;
+  const [a, b] = parsed.args;
+  switch (parsed.cat) {
+    case 'ARTISTTRACKS':
+      return { where: "COALESCE(album_artist, '') = ?", params: [a], order: `album COLLATE NOCASE, ${ALBUM_ORDER}` };
+    case 'ALBUM':
+      return { where: "COALESCE(album_artist, '') = ? AND COALESCE(album, '') = ?", params: [a, b || ''], order: ALBUM_ORDER };
+    case 'GENRETRACKS':
+      return { where: splitMatch('genre'), params: splitMatchParams('genre', a), order: `artist COLLATE NOCASE, album COLLATE NOCASE, ${ALBUM_ORDER}` };
+    case 'COMPOSER':
+      return { where: splitMatch('composer'), params: splitMatchParams('composer', a), order: `album COLLATE NOCASE, ${ALBUM_ORDER}` };
+    case 'FOLDER':
+      return { where: UNDER_FOLDER, params: [a, a], order: 'path' };
+    case 'TRACKS':
+      // The letter comes from the request: one of ours or nothing, and never
+      // pasted into the SQL.
+      if (!/^[A-Z#]$/.test(a)) return null;
+      return a === '#'
+        ? { where: `${TITLE_BUCKET_EXPR} NOT BETWEEN 'A' AND 'Z'`, params: [], order: 'title COLLATE NOCASE' }
+        : { where: `${TITLE_BUCKET_EXPR} = ?`, params: [a], order: 'title COLLATE NOCASE' };
+    default:
+      return null;
+  }
 }
+
+// Shuffle: up to `limit` songs drawn at random from ALL of a container's.
 function canShuffleWhole(containerId) {
-  return available() && String(containerId || '').startsWith('L:') && !!wholeSelection(containerId);
+  if (!available() || !String(containerId || '').startsWith('L:')) return false;
+  const parsed = parseId(containerId);
+  if (parsed && parsed.args && ['PLEXPLAYLIST', 'LOCALPLAYLIST'].includes(parsed.cat)) return true;
+  return !!selectionFor(containerId);
+}
+function sample(list, count) {
+  const out = Math.min(count, list.length);
+  for (let i = 0; i < out; i++) {
+    const j = i + Math.floor(Math.random() * (list.length - i));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list.slice(0, out);
 }
 async function shuffledTracks(containerId, limit) {
-  const sel = wholeSelection(containerId);
-  if (!sel) return [];
-  const rows = prep(
-    `SELECT path, title, artist, album, duration_s, mime, art, transcode FROM tracks WHERE ${sel.where} ORDER BY RANDOM() LIMIT ?`
-  ).all(...sel.params, limit);
+  if (!canShuffleWhole(containerId)) return [];
+  const { cat, args } = parseId(containerId);
+  if (cat === 'LOCALPLAYLIST') return localPlaylists.shuffled(args[0], limit);
+  let ids;
+  let read;
+  if (cat === 'PLEXPLAYLIST') {
+    if (!plexTablesExist()) return [];
+    ids = Array.from({ length: plexPlaylistLength(args[0]) }, (_, i) => i);
+    const st = prep(`SELECT ${TRACK_COLUMNS.split(', ').map((c) => `t.${c}`).join(', ')}
+      FROM plex_playlist_tracks pt JOIN tracks t ON t.path = pt.path
+      WHERE pt.playlist_id = ? AND pt.position IN (SELECT value FROM json_each(?))`);
+    read = (chunk) => st.all(args[0], JSON.stringify(chunk));
+  } else {
+    const sel = selectionFor(containerId);
+    ids = prep(`SELECT rowid AS id FROM tracks WHERE ${sel.where}`).all(...sel.params).map((r) => r.id);
+    read = readRows;
+  }
   // Thousands of items take a moment to build: let the server breathe.
+  const picked = sample(ids, limit);
   const items = [];
-  for (let i = 0; i < rows.length; i += 200) {
-    items.push(...rows.slice(i, i + 200).map(trackItem));
+  for (let i = 0; i < picked.length; i += 200) {
+    items.push(...read(picked.slice(i, i + 200)).map(trackItem));
     await new Promise((resolve) => setImmediate(resolve));
   }
   return items;
+}
+
+function readRows(ids) {
+  const rows = prep(`SELECT rowid AS id, ${TRACK_COLUMNS} FROM tracks WHERE rowid IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids));
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
 }
 
 // LIKE pattern with user input made literal.
@@ -236,8 +319,10 @@ function trackItem(row) {
 
 function albumItem(artist, album, art) {
   return {
+    // The id keeps what the files say (nothing, for songs without an album):
+    // an id with the words 'Unknown Album' in it opened an empty page.
     id: `L:ALBUM${SEP}${artist}${SEP}${album}`,
-    title: album,
+    title: album || 'Unknown Album',
     artist: artist || null,
     browsable: true,
     // MAX(art) in the callers: string ordering makes 'f:' beat 'e:'
@@ -256,7 +341,7 @@ function page(items, total, start) {
 
 // Runs a COUNT + a LIMIT/OFFSET pair for simple list queries.
 function pagedQuery(countSql, listSql, params, start, limit, mapRow) {
-  const total = prep(countSql).get(...params).c;
+  const total = memoRecent(`count|${countSql}|${JSON.stringify(params)}`, () => prep(countSql).get(...params).c);
   const rows = prep(listSql).all(...params, limit, start);
   return page(rows.map(mapRow), total, start);
 }
@@ -266,18 +351,16 @@ function pagedQuery(countSql, listSql, params, start, limit, mapRow) {
 // ---------------------------------------------------------------------
 function getCategories() {
   if (!available()) return [];
-  const trackCount = prep('SELECT COUNT(*) AS c FROM tracks').get().c;
-  if (trackCount === 0) return [];
+  const has = (sql) => memoIndex(`has|${sql}`, () => ({ yes: !!prep(`SELECT EXISTS (${sql}) AS yes`).get().yes })).yes;
+  if (!has('SELECT 1 FROM tracks')) return [];
   const categories = [
     { id: 'L:ALL', title: 'Search' },
     { id: 'L:ARTISTS', title: 'Artists' },
     { id: 'L:ALBUMS', title: 'Albums' },
     { id: 'L:RECENT', title: 'Recently Added' }
   ];
-  const genreCount = prep("SELECT COUNT(*) AS c FROM tracks WHERE genre IS NOT NULL AND genre <> ''").get().c;
-  if (genreCount > 0) categories.push({ id: 'L:GENRES', title: 'Genres' });
-  const composerCount = prep("SELECT COUNT(*) AS c FROM tracks WHERE composer IS NOT NULL AND composer <> ''").get().c;
-  if (composerCount > 0) categories.push({ id: 'L:COMPOSERS', title: 'Composers' });
+  if (has("SELECT 1 FROM tracks WHERE genre > ''")) categories.push({ id: 'L:GENRES', title: 'Genres' });
+  if (has("SELECT 1 FROM tracks WHERE composer > ''")) categories.push({ id: 'L:COMPOSERS', title: 'Composers' });
   if (plexPlaylistCount() > 0) categories.push({ id: 'L:PLEXPLAYLISTS', title: 'Plex Playlists' });
   categories.push({ id: 'L:TRACKS', title: 'Songs' });
   categories.push({ id: 'L:FOLDERS', title: 'Folders' });
@@ -287,39 +370,16 @@ function getCategories() {
 // ---------------------------------------------------------------------
 // Per-category listers
 // ---------------------------------------------------------------------
-function listArtists(where, params, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(DISTINCT COALESCE(album_artist, '')) AS c FROM tracks ${where}`,
-    `SELECT COALESCE(album_artist, '') AS artist, MAX(art) AS art
-     FROM tracks ${where} GROUP BY COALESCE(album_artist, '')
-     ORDER BY artist COLLATE NOCASE LIMIT ? OFFSET ?`,
-    params, start, limit,
-    (r) => ({
-      id: `L:ARTIST${SEP}${r.artist}`,
-      title: r.artist || 'Unknown Artist',
-      browsable: true,
-      albumArtUrl: artUrl(r.art)
-    })
-  );
-}
-
-function listAlbums(where, params, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tracks ${where} GROUP BY COALESCE(album_artist, ''), COALESCE(album, ''))`,
-    `SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art
-     FROM tracks ${where} GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')
-     ORDER BY album COLLATE NOCASE, artist COLLATE NOCASE LIMIT ? OFFSET ?`,
-    params, start, limit,
-    (r) => albumItem(r.artist, r.album || 'Unknown Album', r.art)
-  );
-}
-
+// Songs in a given order. Only the order (a list of row numbers) is worked
+// out for the whole list, once; each page then reads just its own songs.
 function listTracks(where, params, orderBy, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(*) AS c FROM tracks ${where}`,
-    `SELECT path, title, artist, album, duration_s, mime, art, transcode FROM tracks ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-    params, start, limit, trackItem
-  );
+  const ids = memoRecent(`rows|${where}|${orderBy}|${JSON.stringify(params)}`,
+    () => prep(`SELECT rowid AS id FROM tracks WHERE ${where} ORDER BY ${orderBy}`).all(...params).map((r) => r.id));
+  return page(readRows(ids.slice(start, start + limit)).map(trackItem), ids.length, start);
+}
+function listSelection(containerId, start, limit) {
+  const sel = selectionFor(containerId);
+  return sel ? listTracks(sel.where, sel.params, sel.order, start, limit) : page([], 0, start);
 }
 
 function artistAlbums(artist, start, limit) {
@@ -329,74 +389,51 @@ function artistAlbums(artist, start, limit) {
      FROM tracks WHERE COALESCE(album_artist, '') = ? GROUP BY COALESCE(album, '')
      ORDER BY year IS NULL, year, album COLLATE NOCASE LIMIT ? OFFSET ?`,
     [artist], start, limit,
-    (r) => albumItem(artist, r.album || 'Unknown Album', r.art)
+    (r) => albumItem(artist, r.album, r.art)
   );
 }
 
-function albumTracks(artist, album, start, limit) {
-  return listTracks(
-    'WHERE COALESCE(album_artist, \'\') = ? AND COALESCE(album, \'\') = ?',
-    [artist, album],
-    'disc_no IS NULL, disc_no, track_no IS NULL, track_no, title COLLATE NOCASE',
-    start, limit
-  );
-}
-
-function listGenres(where, params, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(DISTINCT genre) AS c FROM tracks ${where}`,
-    `SELECT genre, COUNT(*) AS n FROM tracks ${where} GROUP BY genre ORDER BY genre COLLATE NOCASE LIMIT ? OFFSET ?`,
-    params, start, limit,
-    (r) => ({ id: `L:GENRE${SEP}${r.genre}`, title: r.genre, browsable: true })
-  );
-}
-
-// NOT INDEXED: every row has to be read for its genre anyway, and going
-// through idx_tracks_browse to do that takes twice as long.
 function genreAlbums(genre, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tracks NOT INDEXED WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, ''))`,
+  const albums = memoRecent(`genreAlbums|${genre}`, () => prep(
     `SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art
-     FROM tracks NOT INDEXED WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')
-     ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE LIMIT ? OFFSET ?`,
-    splitMatchParams(genre), start, limit,
-    (r) => albumItem(r.artist, r.album || 'Unknown Album', r.art)
-  );
-}
-
-function listComposers(where, params, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(DISTINCT composer) AS c FROM tracks ${where}`,
-    `SELECT composer FROM tracks ${where} GROUP BY composer ORDER BY composer COLLATE NOCASE LIMIT ? OFFSET ?`,
-    params, start, limit,
-    (r) => ({ id: `L:COMPOSER${SEP}${r.composer}`, title: r.composer, browsable: true })
-  );
+     FROM tracks WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')
+     ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE`
+  ).all(...splitMatchParams('genre', genre)));
+  return pageFolded(albums, (r) => albumItem(r.artist, r.album, r.art), start, limit);
 }
 
 // Folder tree derived from indexed paths -- only compatible, indexed
 // files appear, which is the point (a filesystem view would show
 // hi-res/incompatible files that error when tapped). Path PK range
 // scan, then one pass to split out immediate children.
+// Jumps from one subfolder to the next instead of reading every song below.
 function folderChildren(relDir, start, limit) {
   const prefix = relDir ? `${relDir}/` : '';
-  const st = prep("SELECT path, title, artist, album, duration_s, mime, art, transcode FROM tracks WHERE path >= ? AND path < ? ORDER BY path");
-  const dirs = new Map(); // name -> child rel
-  const files = [];
-  for (const row of st.iterate(prefix, `${prefix}\uffff`)) {
-    const rest = row.path.slice(prefix.length);
-    const slash = rest.indexOf('/');
-    if (slash === -1) {
-      files.push(trackItem(row));
-    } else {
-      const name = rest.slice(0, slash);
-      if (!dirs.has(name)) dirs.set(name, prefix + name);
+  const { dirs, files } = memoRecent(`folder|${relDir}`, () => {
+    const found = { dirs: [], files: [] };
+    const next = prep('SELECT rowid AS id, path FROM tracks WHERE path >= ? ORDER BY path LIMIT 1');
+    for (let from = prefix; ;) {
+      const row = next.get(from);
+      if (!row || !row.path.startsWith(prefix)) break;
+      const rest = row.path.slice(prefix.length);
+      const slash = rest.indexOf('/');
+      if (slash === -1) {
+        found.files.push(row.id);
+        from = `${row.path}\u0001`;
+      } else {
+        found.dirs.push(rest.slice(0, slash));
+        from = `${prefix}${rest.slice(0, slash)}0`; // '0' comes right after '/'
+      }
     }
-  }
-  const dirItems = [...dirs.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([name, rel]) => ({ id: `L:FOLDER${SEP}${rel}`, title: name, browsable: true }));
-  const all = [...dirItems, ...files];
-  return page(all.slice(start, start + limit), all.length, start);
+    found.dirs.sort((a, b) => a.localeCompare(b));
+    return found;
+  });
+  const dirItems = dirs.slice(start, start + limit)
+    .map((name) => ({ id: `L:FOLDER${SEP}${prefix}${name}`, title: name, browsable: true }));
+  const at = Math.max(0, start - dirs.length);
+  const room = limit - dirItems.length;
+  const fileItems = room > 0 ? readRows(files.slice(at, at + room)).map(trackItem) : [];
+  return page([...dirItems, ...fileItems], dirs.length + files.length, start);
 }
 
 // ---------------------------------------------------------------------
@@ -440,17 +477,24 @@ function listPlexPlaylists(search, start, limit) {
   );
 }
 
-// Plex order, kept as-is (duplicates included). Files that left the
-// index since the last sync simply drop out of the join.
+// Plex order, kept as-is (duplicates included). Songs are numbered 0, 1, 2...
+// per playlist, so a page is a range of numbers wherever it is in the list.
+// Files that left the index since the last sync are left out of the page;
+// `returned` counts them, `row` is each song's number.
+function plexPlaylistLength(id) {
+  return memoRecent(`plexLength|${id}`,
+    () => (prep('SELECT MAX(position) AS m FROM plex_playlist_tracks WHERE playlist_id = ?').get(id).m ?? -1) + 1);
+}
 function plexPlaylistTracks(id, start, limit) {
   if (!plexTablesExist()) return page([], 0, start);
-  return pagedQuery(
-    'SELECT COUNT(*) AS c FROM plex_playlist_tracks pt JOIN tracks t ON t.path = pt.path WHERE pt.playlist_id = ?',
-    `SELECT t.path, t.title, t.artist, t.album, t.duration_s, t.mime, t.art, t.transcode
+  const total = plexPlaylistLength(id);
+  const rows = prep(`SELECT pt.position, ${TRACK_COLUMNS.split(', ').map((c) => `t.${c}`).join(', ')}
      FROM plex_playlist_tracks pt JOIN tracks t ON t.path = pt.path
-     WHERE pt.playlist_id = ? ORDER BY pt.position LIMIT ? OFFSET ?`,
-    [id], start, limit, trackItem
-  );
+     WHERE pt.playlist_id = ? AND pt.position >= ? AND pt.position < ? ORDER BY pt.position`).all(id, start, start + limit);
+  return {
+    ...page(rows.map((r) => ({ ...trackItem(r), row: r.position })), total, start),
+    returned: Math.max(0, Math.min(limit, total - start))
+  };
 }
 
 // ---------------------------------------------------------------------
@@ -497,16 +541,17 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
   try {
     switch (cat) {
       case 'ARTISTS': {
-        if (search !== undefined) {
-          return listArtists("WHERE COALESCE(album_artist, '') LIKE ? ESCAPE '\\'", [likePattern(search)], safeStart, safeLimit);
-        }
-        const idx = artistIndex();
+        let idx = artistIndex();
         const toItem = (a) => ({
           id: `L:ARTIST${SEP}${a.name}`,
           title: a.name || 'Unknown Artist',
           browsable: true,
           albumArtUrl: artUrl(a.art)
         });
+        if (search !== undefined) {
+          idx = idx.filter((a) => a.fold.includes(fold(search)));
+          return pageFolded(idx, toItem, safeStart, safeLimit);
+        }
         if (args) {
           return pageFolded(idx.filter((a) => a.letter === args[0]), toItem, safeStart, safeLimit);
         }
@@ -534,17 +579,17 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
         return page(inner.items, inner.total + 1, safeStart);
       }
       case 'ARTISTTRACKS':
-        return listTracks(
-          "WHERE COALESCE(album_artist, '') = ?", [args[0]],
-          'album COLLATE NOCASE, disc_no IS NULL, disc_no, track_no IS NULL, track_no, title COLLATE NOCASE',
-          safeStart, safeLimit
-        );
+      case 'GENRETRACKS':
+      case 'COMPOSER':
+      case 'ALBUM':
+        return listSelection(containerId, safeStart, safeLimit);
       case 'ALBUMS': {
+        let idx = albumIndex();
+        const toItem = (a) => albumItem(a.artist, a.album, a.art);
         if (search !== undefined) {
-          return listAlbums("WHERE COALESCE(album, '') LIKE ? ESCAPE '\\'", [likePattern(search)], safeStart, safeLimit);
+          idx = idx.filter((a) => a.fold.includes(fold(search)));
+          return pageFolded(idx, toItem, safeStart, safeLimit);
         }
-        const idx = albumIndex();
-        const toItem = (a) => albumItem(a.artist, a.album || 'Unknown Album', a.art);
         if (args) {
           return pageFolded(idx.filter((a) => a.letter === args[0]), toItem, safeStart, safeLimit);
         }
@@ -556,30 +601,21 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
         }
         return pageFolded(idx, toItem, safeStart, safeLimit);
       }
-      case 'ALBUM':
-        return albumTracks(args[0], args[1] || '', safeStart, safeLimit);
       case 'TRACKS': {
         if (search !== undefined) {
           return listTracks(
-            "WHERE (title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\')",
+            "(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\')",
             [likePattern(search), likePattern(search)],
             'title COLLATE NOCASE', safeStart, safeLimit
           );
         }
-        if (args) {
-          // The letter comes from the request: one of ours or nothing, and
-          // never pasted into the SQL.
-          if (!/^[A-Z#]$/.test(args[0])) return page([], 0, safeStart);
-          if (args[0] !== '#') {
-            return listTracks(`WHERE ${TITLE_BUCKET_EXPR} = ?`, [args[0]], 'title COLLATE NOCASE', safeStart, safeLimit);
-          }
-          return listTracks(`WHERE ${TITLE_BUCKET_EXPR} NOT BETWEEN 'A' AND 'Z'`, [], 'title COLLATE NOCASE', safeStart, safeLimit);
-        }
+        if (args) return listSelection(containerId, safeStart, safeLimit);
         // Songs is always bucketed -- a flat 160k-row list helps nobody.
         // Article-stripped in SQL so "The ..." titles land on their
         // real letter (diacritics stay '#' at this scale).
-        const rows = prep(`SELECT ${TITLE_BUCKET_EXPR} AS letter, COUNT(*) AS c FROM tracks GROUP BY letter`).all();
-        const present = new Set(rows.map((r) => (/^[A-Z]$/.test(r.letter || '') ? r.letter : '#')));
+        const present = memoIndex('titleLetters', () => new Set(
+          prep(`SELECT DISTINCT ${TITLE_BUCKET_EXPR} AS letter FROM tracks`).all().map((r) => (/^[A-Z]$/.test(r.letter || '') ? r.letter : '#'))
+        ));
         const order = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
         const items = letterBucketItems('L:TRACKS', order.filter((l) => present.has(l)).map((l) => ({ letter: l })));
         return page(items.slice(safeStart, safeStart + safeLimit), items.length, safeStart);
@@ -594,12 +630,6 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
       }
       case 'GENRE':
         return genreAlbums(args[0], safeStart, safeLimit);
-      case 'GENRETRACKS':
-        return listTracks(
-          `WHERE ${splitMatch('genre')}`, splitMatchParams(args[0]),
-          'artist COLLATE NOCASE, album COLLATE NOCASE, disc_no IS NULL, disc_no, track_no IS NULL, track_no',
-          safeStart, safeLimit
-        );
       case 'COMPOSERS': {
         let idx = splitIndex('composer');
         const toItem = (c) => ({ id: `L:COMPOSER${SEP}${c.name}`, title: c.name, browsable: true });
@@ -618,12 +648,6 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
         }
         return pageFolded(idx, toItem, safeStart, safeLimit);
       }
-      case 'COMPOSER':
-        return listTracks(
-          `WHERE ${splitMatch('composer')}`, splitMatchParams(args[0]),
-          'album COLLATE NOCASE, disc_no IS NULL, disc_no, track_no IS NULL, track_no',
-          safeStart, safeLimit
-        );
       case 'FOLDERS':
         return folderChildren('', safeStart, safeLimit);
       case 'FOLDER':
@@ -645,32 +669,33 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
       case 'PLEXPLAYLIST':
         return plexPlaylistTracks(args[0], safeStart, safeLimit);
       case 'RECENT':
-        // Newest files first -- indexed on mtime_ms, so the sort is
-        // cheap; a fresh rip clusters at the top by album naturally.
-        return listTracks('WHERE 1=1', [], 'mtime_ms DESC, path', safeStart, safeLimit);
+        // Newest first by when the scanner first saw them; everything one
+        // scan found counts as the same moment, so albums stay together.
+        return pagedQuery(
+          'SELECT COUNT(*) AS c FROM tracks',
+          `SELECT ${TRACK_COLUMNS} FROM tracks ORDER BY added_ms DESC, path LIMIT ? OFFSET ?`,
+          [], safeStart, safeLimit, trackItem
+        );
       case 'ALL': {
         // Unified search across artists, albums, and songs. Empty
         // query = empty page (the search box is the interface); with a
         // term: up to 30 artists + 40 albums, songs fill to 200. One
         // page total -- refine the term rather than paging deep.
         if (search === undefined || !String(search).trim()) return page([], 0, safeStart);
-        const pat = likePattern(search);
-        const artists = prep(
-          "SELECT COALESCE(album_artist, '') AS name, MAX(art) AS art FROM tracks WHERE COALESCE(album_artist, '') LIKE ? ESCAPE '\\' GROUP BY COALESCE(album_artist, '') ORDER BY name COLLATE NOCASE LIMIT 30"
-        ).all(pat).map((r) => ({
-          id: `L:ARTIST${SEP}${r.name}`, title: r.name, browsable: true, artist: 'Artist', albumArtUrl: artUrl(r.art)
-        }));
-        const albums = prep(
-          "SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art FROM tracks WHERE COALESCE(album, '') LIKE ? ESCAPE '\\' GROUP BY COALESCE(album_artist, ''), COALESCE(album, '') ORDER BY album COLLATE NOCASE LIMIT 40"
-        ).all(pat).map((r) => ({
-          id: `L:ALBUM${SEP}${r.artist}${SEP}${r.album}`, title: r.album, browsable: true,
-          artist: `Album \u00b7 ${r.artist || 'Unknown Artist'}`, albumArtUrl: artUrl(r.art)
-        }));
-        const room = 200 - artists.length - albums.length;
-        const tracks = prep(
-          "SELECT path, title, artist, album, duration_s, mime, art, transcode FROM tracks WHERE (title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\') ORDER BY title COLLATE NOCASE LIMIT ?"
-        ).all(pat, pat, room).map(trackItem);
-        const items = [...artists, ...albums, ...tracks];
+        const items = memoRecent(`all|${search}`, () => {
+          const term = fold(search);
+          const artists = artistIndex().filter((a) => a.name && a.fold.includes(term)).slice(0, 30).map((a) => ({
+            id: `L:ARTIST${SEP}${a.name}`, title: a.name, browsable: true, artist: 'Artist', albumArtUrl: artUrl(a.art)
+          }));
+          const albums = albumIndex().filter((a) => a.album && a.fold.includes(term)).slice(0, 40).map((a) => ({
+            ...albumItem(a.artist, a.album, a.art), artist: `Album \u00b7 ${a.artist || 'Unknown Artist'}`
+          }));
+          const pat = likePattern(search);
+          const ids = prep(
+            "SELECT rowid AS id FROM tracks WHERE (title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\') ORDER BY title COLLATE NOCASE LIMIT ?"
+          ).all(pat, pat, PAGE_LIMIT - artists.length - albums.length).map((r) => r.id);
+          return [...artists, ...albums, ...readRows(ids).map(trackItem)];
+        });
         return page(items.slice(safeStart, safeStart + safeLimit), items.length, safeStart);
       }
       case 'TRACK': {
@@ -696,6 +721,7 @@ module.exports = {
   flattenContainerId,
   canShuffleWhole,
   shuffledTracks,
+  selectionFor,
   getCategories,
   available,
   SEP

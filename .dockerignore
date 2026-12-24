@@ -4,3 +4,18 @@ npm-debug.log
 .gitignore
 *.md
 .env
+.env.*
+.claude
+.github
+docs
+templates
+# What a local run leaves in data/
+data/*.db*
+data/*.bad
+data/artcache*
+data/transcode
+data/thumbs
+data/speakers-*.json
+data/saved-groups.json
+data/account-names.json
+data/incompatible-files.txt

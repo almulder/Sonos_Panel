@@ -40,19 +40,24 @@
     }
   }, { passive: true });
 
-  function finish() {
+  function reset() {
+    if (!el) return;
+    el.style.display = 'none';
+    el.style.transform = '';
+    el.classList.remove('is-ready', 'is-loading');
+  }
+  async function finish(e) {
     if (!armed) return;
-    if (pulled >= THRESHOLD_PX) {
-      if (el) el.classList.add('is-loading');
-      window.location.reload();
-    } else if (el) {
-      el.style.display = 'none';
-      el.style.transform = '';
-      el.classList.remove('is-ready');
-    }
+    const go = pulled >= THRESHOLD_PX && e.type === 'touchend';
     armed = false;
     startY = null;
     pulled = 0;
+    if (!go) { reset(); return; }
+    if (el) el.classList.add('is-loading');
+    // With the server down (an update, say) a reload would end on the
+    // browser's error page, which a wall panel can't get away from.
+    if (await window.serverIsUp()) window.location.reload();
+    else reset();
   }
   document.addEventListener('touchend', finish);
   document.addEventListener('touchcancel', finish);

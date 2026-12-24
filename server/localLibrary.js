@@ -215,10 +215,17 @@ function detectLanIp() {
   return null;
 }
 
+// Asked for every address built, several per song in a list.
+let lanIpCache = { ip: null, at: 0 };
+function lanIp() {
+  if (!lanIpCache.ip || Date.now() - lanIpCache.at > 10000) lanIpCache = { ip: detectLanIp(), at: Date.now() };
+  return lanIpCache.ip;
+}
+
 function getPublicBaseUrl() {
   const configured = (process.env.PUBLIC_BASE_URL || '').trim();
   if (configured) return configured.replace(/\/+$/, '');
-  const ip = detectLanIp();
+  const ip = lanIp();
   if (!ip) return null;
   // Port 80 is the template default and the URL reads cleaner bare;
   // any other port has to be explicit for the speakers to connect.
@@ -291,94 +298,6 @@ function describeTrack(relPath) {
   };
 }
 
-// Directory listing for the test harness (and, later, the Folders
-// browse category). Returns dirs + audio files only, sorted dirs-first,
-// capped so an accidental ls of a 20k-file flat folder can't melt the
-// response.
-const LS_MAX_ENTRIES = 500;
-
-function listDir(relPath) {
-  const abs = resolveSafe(relPath || '');
-  if (!abs) return null;
-  let entries;
-  try {
-    entries = fs.readdirSync(abs, { withFileTypes: true });
-  } catch (err) {
-    return null;
-  }
-  const dirs = [];
-  const files = [];
-  for (const ent of entries) {
-    if (ent.name.startsWith('.')) continue;
-    if (ent.isDirectory()) dirs.push({ name: ent.name, type: 'dir' });
-    else if (ent.isFile() && isAudioFile(ent.name)) files.push({ name: ent.name, type: 'file' });
-  }
-  dirs.sort((a, b) => a.name.localeCompare(b.name));
-  files.sort((a, b) => a.name.localeCompare(b.name));
-  const all = [...dirs, ...files];
-  return {
-    dir: relPath || '',
-    truncated: all.length > LS_MAX_ENTRIES,
-    entries: all.slice(0, LS_MAX_ENTRIES)
-  };
-}
-
-// ---------------------------------------------------------------------
-// Track duration -- needed because, confirmed via debug-transport on
-// real hardware: the speaker reports TrackDuration 0:00:00 for plain
-// HTTP queue items unless the enqueued DIDL's <res> element carries a
-// duration attribute. Without it the panel's progress bar has no total
-// to count against (elapsed shows, remaining/length don't). Durations
-// are read from the file's own headers via music-metadata (pinned to
-// 7.x -- the last CommonJS-compatible line; 8+ is ESM-only and can't
-// be require()d on Node 18). This is the Phase 2 tag library pulled
-// forward for one field; the Phase 2 scanner will store durations in
-// the index so the queue-time parse below leaves the hot path.
-// ---------------------------------------------------------------------
-let musicMetadata = null;
-function loadMusicMetadata() {
-  if (musicMetadata === null) {
-    try {
-      musicMetadata = require('music-metadata');
-    } catch (err) {
-      musicMetadata = false;
-      debugLog.warn('locallib', `music-metadata unavailable (${err.message}) -- track durations will be unknown`);
-    }
-  }
-  return musicMetadata || null;
-}
-
-// abs path -> {mtimeMs, size, seconds}; keyed on mtime+size so an
-// edited/replaced file re-parses but repeat plays of the same file
-// don't. Failed parses cache as 0 for the same reason.
-const durationCache = new Map();
-
-async function getTrackDurationSeconds(absPath) {
-  let stat;
-  try {
-    stat = fs.statSync(absPath);
-  } catch (err) {
-    return 0;
-  }
-  const cached = durationCache.get(absPath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.seconds;
-  const mm = loadMusicMetadata();
-  if (!mm) return 0;
-  let seconds = 0;
-  try {
-    // duration:true forces an accurate read even for formats that
-    // would otherwise need estimating (e.g. VBR MP3 without a Xing
-    // header means scanning the whole file) -- acceptable at
-    // queue-time for a handful of tracks on local disks.
-    const meta = await mm.parseFile(absPath, { duration: true });
-    seconds = Math.round((meta.format && meta.format.duration) || 0);
-  } catch (err) {
-    debugLog.warn('locallib', `duration parse failed for ${absPath}: ${err.message}`);
-  }
-  durationCache.set(absPath, { mtimeMs: stat.mtimeMs, size: stat.size, seconds });
-  return seconds;
-}
-
 // ---------------------------------------------------------------------
 // DIDL-Lite builder for local tracks -- lives here (not sonos.js) so the
 // browse layer can attach ready-made metadata to every track item
@@ -388,6 +307,9 @@ async function getTrackDurationSeconds(absPath) {
 // ---------------------------------------------------------------------
 function escapeXml(value) {
   return String(value)
+    // Not allowed in XML in any form; a tag with one had the song refused.
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -443,13 +365,11 @@ module.exports = {
   clearFolderArtCache,
   buildArtUri,
   buildEmbeddedArtUri,
-  getTrackDurationSeconds,
   buildTrackDidl,
   resolveSafe,
   getPublicBaseUrl,
   buildStreamUri,
   buildTranscodeUri,
   describeTrack,
-  listDir,
   logStartupState
 };

@@ -59,7 +59,7 @@ not a panel limitation.
   the panel), so nobody interrupts anyone else's stream by grabbing a
   station from the wrong login
 - **Music service directory** (`public/icons/music_services.js`): all
-  134 Sonos-supported services with display names and icons, fully
+  135 Sonos-supported services with display names and icons, fully
   user-editable -- no code changes needed to add or rename a service
   (see "Adding a music service" below)
 - **Network Music Library**: browse and stream your own music files
@@ -227,6 +227,35 @@ PoE panel whose CPU is ~13x slower than a laptop):
   converted copy is cached, so seeking and gapless playback work as
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
+
+### Updated: v0.24.9 - Dec 23, 2026
+
+A large clean-up after a full review of the code.
+
+- **Quick taps do what you meant**: tapping two songs in a row plays the
+  second one, and a double tap no longer starts a song twice. Removing,
+  moving or picking a song in the queue checks that it's still the same
+  song first, so a queue that just changed can't lose the wrong one
+- **The queue opens at the song that's playing**, however long the list
+  is, and shows your change at once
+- **Volume bars are harder to bump**: drag from anywhere on the bar, or
+  tap it to go 5 up or down. Scrolling past a room no longer changes its
+  volume
+- **Long lists are quicker**: "Load more" adds to the list instead of
+  drawing it again, and covers are loaded small and only when they're
+  in view
+- **Problems are shown**: when a speaker doesn't answer or an action
+  fails, the panel says so instead of doing nothing
+- **Each tablet remembers its room**, and an address like
+  `http://<panel>/?room=Kitchen` always opens on that room
+- **Reconnects by itself** after the server or Wi-Fi was away, and loads
+  an update the next time the screensaver starts. The touch that wakes
+  the screen no longer presses what's under it
+- **No speakers found at start**: the panel keeps looking by itself
+- **Restarts are lighter**: no library scan if the last one was less
+  than 6 hours ago
+- **Container**: a health check and updated packages.
+  A new version is started once as a test before it's published
 
 ### Updated: v0.24.8 - Dec 22, 2026
 
@@ -751,7 +780,7 @@ name in the first column is the environment variable in both cases.
 | `MUSIC_DIR` | (blank) | Folder of music files enabling the Network Music Library. On Unraid this is the **Music Path** field, mapped read-only |
 | `PASSCODE` | (blank) | 4-digit code enabling the passcode lock. Blank = everything unlocked |
 | `SCREENSAVER_TIMEOUT_SECONDS` | `600` | Idle seconds before the screensaver starts |
-| `RESCAN_SCHEDULE` | (blank) | `daily@HH:MM` or `weekly@DAY@HH:MM` library rescans (a quick incremental scan always runs at startup) |
+| `RESCAN_SCHEDULE` | (blank) | `daily@HH:MM` or `weekly@DAY@HH:MM` library rescans (a quick scan also runs at startup, unless the last one was less than 6 hours ago) |
 | `TZ` | `America/Denver` | Timezone for the rescan schedule |
 | `PORT` | `3000` | Port the panel listens on (the Unraid template uses `80`) |
 | `PUBLIC_BASE_URL` | auto | URL the speakers use to stream from the panel. Auto-detected; only set it if local files won't play |
@@ -760,8 +789,16 @@ name in the first column is the environment variable in both cases.
 | `PLEX_URL` | (blank) | Your Plex server, e.g. `http://10.1.10.25:32400`. With `PLEX_TOKEN`, shows your Plex playlists in the Local Library -- see [Plex playlists](#plex-playlists) |
 | `PLEX_TOKEN` | (blank) | Your Plex token (X-Plex-Token) |
 | `PLEX_PATH_PREFIX` | auto | The folder Plex sees as the root of your Music Path, e.g. `/data/music` -- several separated by `;` if your Plex library spans folders. Only set it if no Plex tracks are matched |
+| `THEME_COLOR` | `#e8a33d` | The panel's highlight color |
+| `SONOS_DEMO` | (blank) | `1` shows example rooms and never looks for speakers, for trying the panel out |
 | `DATA_DIR` | `./data` | Where the library index, artwork cache, and saved settings live |
 | `TAB2_URL`, `TAB3_URL`, `TAB4_URL` | (blank) | Each adds an extra tab embedding that URL. Optional `TAB2_TITLE` / `_ICON` / `_COLOR` etc. style them -- see [Extra tabs](#extra-tabs) |
+
+### Opening the panel on one room
+
+Each tablet or phone reopens on the room it showed last. To always
+start on the same room, add it to the address, for example
+`http://10.1.10.50/?room=Kitchen` (write a space as `%20`).
 
 ### The passcode lock
 
@@ -773,7 +810,9 @@ guests can play whatever they like without rearranging your setup. An
 onscreen keypad appears -- no keyboard needed on a tablet. Once
 entered, the panel stays unlocked while it's being used and re-locks
 after 60 seconds of no touches. Leave it blank to disable the lock
-entirely.
+entirely. After 5 wrong codes the panel waits a minute before
+the next try. The lock keeps guests from changing things by accident;
+it isn't protection against someone on your network who means harm.
 
 ### The screensaver
 
@@ -1037,13 +1076,13 @@ Sources refresh button (not on a timer, and not after `RESCAN_SCHEDULE`
 scans). A refresh only re-reads the playlists Plex reports as changed,
 unless a library scan found new or removed files since the last one.
 After editing a playlist in Plex, tap refresh to see it. They're read-only in the panel: to change one,
-edit it in Plex. As with any container, Play queues up to the first
-500 songs.
+edit it in Plex. As with any container, Play queues up to 5,000
+songs.
 
 ## Adding a music service
 
 Service names and icons live in one user-editable file:
-`public/icons/music_services.js`, shipped with all 134 services Sonos
+`public/icons/music_services.js`, shipped with all 135 services Sonos
 supports. Each entry is `key: 'Display Name'` -- the key is the
 service's stream name lowercased with punctuation removed, and its
 icon is simply `<key>.png` in the same folder. Matching is by prefix,
@@ -1055,8 +1094,7 @@ stream name -- which is exactly the key you need to add**. The Docker
 log also prints the raw name and ready-made key every time a source
 plays (`Play source: ...`), and dumps every favorite's raw label at
 startup. Add the line, drop in a PNG, refresh the browser. Done -- no
-code, no rebuild. `Download-ServiceLogos.ps1` fetches all the
-official logos from Sonos's support site in one run.
+code, no rebuild.
 
 ## What it deliberately doesn't do
 

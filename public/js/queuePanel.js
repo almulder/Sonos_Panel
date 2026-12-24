@@ -29,9 +29,17 @@ const QueuePanel = (() => {
 
   let room = null;          // room the panel was opened for
   let lastKnownRoom = null; // last focus sonosView pushed to us (survives tab switches)
-  let state = null;         // last /queue response
+  // The part of the queue on screen: `items` are rows start+1, start+2, ...
+  // of the `total`; `next` is where the following page starts. Changed
+  // right on a tap, then checked against the speaker (see edit()).
+  let state = null;
   let actionsPayload = null; // pending Play Now/Next/Add payload
   let refreshTimer = null;
+  let refreshSeq = 0;       // a newer refresh, edit or room makes older answers void
+  let edits = Promise.resolve(); // taps are sent one after another
+  let editsPending = 0;
+  let lastTouchAt = 0;      // someone is scrolling: don't move the list away
+  const PAGE = 200;
 
   function titleCase(str) {
     return String(str || '').replace(/\S+/g, (w) => w.charAt(0).toUpperCase() + w.slice(1));
@@ -43,7 +51,9 @@ const QueuePanel = (() => {
         headers: { 'Content-Type': 'application/json' },
         ...options
       });
-      return await res.json();
+      const data = await res.json().catch(() => null);
+      if (!res.ok && !(data && data.error)) return { error: `the server answered ${res.status}` };
+      return data || {};
     } catch (err) {
       return { error: err.message };
     }
@@ -90,7 +100,13 @@ const QueuePanel = (() => {
       itemsEl.innerHTML = '<li class="queuepanel__empty">Select a room to see its queue</li>';
       return;
     }
-    room = r;
+    showRoom(r);
+  }
+
+  function showRoom(name) {
+    room = name;
+    state = null;
+    lastTouchAt = 0;
     itemsEl.innerHTML = '<li class="queuepanel__empty">Loading\u2026</li>';
     refresh();
   }
@@ -113,18 +129,81 @@ const QueuePanel = (() => {
       return;
     }
     if (newRoom === room) return;
-    room = newRoom;
-    itemsEl.innerHTML = '<li class="queuepanel__empty">Loading\u2026</li>';
-    refresh();
+    showRoom(newRoom);
   }
 
   // ---------------- Up Next panel ----------------
 
+  const rowOf = (item) => state.start + state.items.indexOf(item) + 1;
+
+  // Every change shows at once and is sent after the ones before it. Each
+  // names the song's address too: if the queue changed meanwhile (another
+  // screen, the Sonos app) the server finds the song again or says it's gone,
+  // rather than touching whatever is in that row now.
+  function edit(path, body) {
+    refreshSeq += 1;
+    editsPending += 1;
+    render();
+    const where = roomPath(path);
+    edits = edits.then(async () => {
+      const result = await qapi(where, { method: 'POST', body: JSON.stringify(body) });
+      editsPending -= 1;
+      if (result.error) notice(readable(result.error));
+      if (editsPending === 0) scheduleRefresh();
+    });
+  }
+
+  function readable(error) {
+    if (/moved or is gone/.test(error)) return 'The queue changed meanwhile, so that was skipped.';
+    return "The speaker didn't do that.";
+  }
+
+  let noticeTimer = null;
+  function notice(text) {
+    if (!titleEl) return;
+    titleEl.textContent = text;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { noticeTimer = null; renderTitle(); }, 3500);
+  }
+
+  function removeItem(item) {
+    const trackNo = rowOf(item);
+    if (trackNo <= state.start) return; // already gone
+    state.items.splice(trackNo - state.start - 1, 1);
+    state.total -= 1;
+    state.next -= 1;
+    if (trackNo < state.currentTrackNo) state.currentTrackNo -= 1;
+    edit('/queue/remove', { trackNo, uri: item.uri });
+  }
+
+  // `before`: the row it goes in front of, counted before the move.
+  function moveItem(item, before) {
+    const from = rowOf(item);
+    if (from <= state.start || before === from || before === from + 1) return;
+    if (before < 1 || before > state.total + 1) return;
+    const to = before > from ? before - 1 : before;
+    state.items.splice(from - state.start - 1, 1);
+    // To a row that isn't loaded: the refresh that follows shows it there.
+    if (to > state.start && to <= state.start + state.items.length + 1) state.items.splice(to - state.start - 1, 0, item);
+    const cur = state.currentTrackNo;
+    if (cur === from) state.currentTrackNo = to;
+    else if (from < cur && to >= cur) state.currentTrackNo -= 1;
+    else if (from > cur && to <= cur && cur > 0) state.currentTrackNo += 1;
+    edit('/queue/move', { from, insertBefore: before, uri: item.uri });
+  }
+
+  function jumpTo(item) {
+    const trackNo = rowOf(item);
+    if (trackNo <= state.start) return;
+    state.currentTrackNo = trackNo;
+    edit('/queue/jump', { trackNo, uri: item.uri });
+  }
+
   function rowEl(item, trackNo) {
     const li = document.createElement('li');
     li.className = 'queuepanel__item';
-    li.dataset.trackNo = String(trackNo);
-    if (state && trackNo === state.currentTrackNo) li.classList.add('is-current');
+    if (trackNo === state.currentTrackNo) li.classList.add('is-current');
+    li._item = item;
 
     // Drag handle -- pointer-based so it works on the wall tablets.
     // Drop ABOVE a row inserts before it (the inset highlight marks
@@ -134,12 +213,12 @@ const QueuePanel = (() => {
     grip.className = 'queuepanel__grip';
     grip.textContent = '\u2016';
     grip.setAttribute('aria-label', 'Drag to reorder');
-    grip.addEventListener('pointerdown', (e) => beginDrag(e, li, trackNo));
+    grip.addEventListener('pointerdown', (e) => beginDrag(e, li, item));
     li.appendChild(grip);
 
     const art = document.createElement('div');
     art.className = 'queuepanel__art';
-    if (item.albumArtUrl) art.style.backgroundImage = `url("${item.albumArtUrl}")`;
+    if (item.albumArtUrl) Art.lazy(art, item.albumArtUrl);
     else art.textContent = (item.title || '?').charAt(0).toUpperCase();
     li.appendChild(art);
 
@@ -156,99 +235,163 @@ const QueuePanel = (() => {
       labels.appendChild(a);
     }
     li.appendChild(labels);
-    labels.addEventListener('click', async () => {
-      await qapi(roomPath('/queue/jump'), { method: 'POST', body: JSON.stringify({ trackNo }) });
-      setTimeout(refresh, 600);
-    });
+    labels.addEventListener('click', () => jumpTo(item));
 
     const controls = document.createElement('div');
     controls.className = 'queuepanel__rowbtns';
     const mk = (label, aria, fn) => {
-      const b = document.createElement('button');
-      b.className = 'queuepanel__rowbtn';
-      b.innerHTML = label;
-      b.setAttribute('aria-label', aria);
-      b.addEventListener('click', async (e) => {
+      const btn = document.createElement('button');
+      btn.className = 'queuepanel__rowbtn';
+      btn.innerHTML = label;
+      btn.setAttribute('aria-label', aria);
+      btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        await fn();
-        await refresh();
+        fn();
       });
-      return b;
+      return btn;
     };
-    if (trackNo > 1) {
-      controls.appendChild(mk('&#8593;', 'Move up', () =>
-        qapi(roomPath('/queue/move'), { method: 'POST', body: JSON.stringify({ from: trackNo, insertBefore: trackNo - 1 }) })));
-    }
-    if (state && trackNo < state.total) {
-      controls.appendChild(mk('&#8595;', 'Move down', () =>
-        qapi(roomPath('/queue/move'), { method: 'POST', body: JSON.stringify({ from: trackNo, insertBefore: trackNo + 2 }) })));
-    }
-    controls.appendChild(mk('&#10005;', 'Remove from queue', () =>
-      qapi(roomPath('/queue/remove'), { method: 'POST', body: JSON.stringify({ trackNo }) })));
+    if (trackNo > 1) controls.appendChild(mk('&#8593;', 'Move up', () => moveItem(item, rowOf(item) - 1)));
+    if (trackNo < state.total) controls.appendChild(mk('&#8595;', 'Move down', () => moveItem(item, rowOf(item) + 2)));
+    const remove = mk('&#10005;', 'Remove from queue', () => removeItem(item));
+    remove.classList.add('queuepanel__rowbtn--remove');
+    controls.appendChild(remove);
     li.appendChild(controls);
     return li;
   }
 
+  function renderTitle() {
+    if (!titleEl || noticeTimer) return;
+    const where = state && state.coordinator && state.coordinator !== room
+      ? `${titleCase(room)} (Group: ${titleCase(state.coordinator)})`
+      : titleCase(room);
+    // Hardware-observed on S2: enabling shuffle physically reorders
+    // Q:0 into the play order (and disabling restores the original
+    // order), so the list below IS the play order. The label marks
+    // the mode either way.
+    const shuffleTag = state && state.shuffleOn ? ' \u00b7 Shuffle On' : '';
+    titleEl.textContent = `Up Next on ${where}${shuffleTag}`;
+  }
+
+  function messageRow(text, extraClass) {
+    const li = document.createElement('li');
+    li.className = `queuepanel__empty${extraClass ? ` ${extraClass}` : ''}`;
+    li.textContent = text;
+    return li;
+  }
+
   function render() {
+    if (drag) { drag.renderAfter = true; return; } // not under a finger
+    renderTitle();
+    const scrollTop = itemsEl.scrollTop;
     itemsEl.innerHTML = '';
     if (!state || state.error) {
-      const li = document.createElement('li');
-      li.className = 'queuepanel__empty';
-      li.textContent = state && state.error ? `Couldn't load the queue (${state.error})` : 'Nothing here';
-      itemsEl.appendChild(li);
+      itemsEl.appendChild(messageRow(state && state.error ? `Couldn't load the queue (${state.error})` : 'Nothing here'));
       return;
     }
-    if (state.items.length === 0) {
-      const li = document.createElement('li');
-      li.className = 'queuepanel__empty';
-      li.textContent = 'The queue is empty';
-      itemsEl.appendChild(li);
+    if (state.total === 0 || (state.items.length === 0 && state.next >= state.total)) {
+      itemsEl.appendChild(messageRow('The queue is empty'));
       return;
+    }
+    if (state.start > 0) {
+      const earlier = messageRow(`Load earlier (from ${Math.max(1, state.start - PAGE + 1)})`, 'queuepanel__more');
+      earlier.addEventListener('click', () => loadMore(earlier, true));
+      itemsEl.appendChild(earlier);
     }
     state.items.forEach((item, idx) => itemsEl.appendChild(rowEl(item, state.start + idx + 1)));
-    if (state.start + state.items.length < state.total) {
-      const more = document.createElement('li');
-      more.className = 'queuepanel__empty queuepanel__more';
-      more.textContent = `Load more (${state.start + state.items.length} of ${state.total})`;
-      more.addEventListener('click', async () => {
-        more.textContent = 'Loading\u2026';
-        const next = await qapi(roomPath(`/queue?start=${state.start + state.items.length}`));
-        if (!next.error) {
-          next.items = state.items.concat(next.items);
-          next.start = state.start;
-          state = next;
-          render();
-        }
-      });
+    if (state.next < state.total) {
+      const more = messageRow(`Load more (${state.start + state.items.length} of ${state.total})`, 'queuepanel__more');
+      more.addEventListener('click', () => loadMore(more, false));
       itemsEl.appendChild(more);
+    }
+    itemsEl.scrollTop = scrollTop;
+  }
+
+  // Rows [start, end) of the queue, page by page.
+  async function fetchRange(where, start, end) {
+    let result = null;
+    for (let at = start; !result || (at < end && at < result.total);) {
+      const page = await qapi(`${where}?start=${at}`);
+      if (page.error) return page;
+      const next = page.next || at + (page.items || []).length;
+      result = { ...page, start, next, items: (result ? result.items : []).concat(page.items || []) };
+      if (next <= at) break;
+      at = next;
+    }
+    return result;
+  }
+
+  let loadingMore = false;
+  async function loadMore(row, earlier) {
+    if (loadingMore || editsPending > 0) return;
+    loadingMore = true;
+    row.textContent = 'Loading\u2026';
+    refreshSeq += 1;
+    const seq = refreshSeq;
+    const from = earlier ? Math.max(0, state.start - PAGE) : state.next;
+    const page = await fetchRange(roomPath('/queue'), from, earlier ? state.start : from + 1);
+    loadingMore = false;
+    scheduleRefresh(); // one that was on its way was cancelled above
+    if (seq !== refreshSeq) { render(); return; }
+    if (!page.error) {
+      const heightBefore = itemsEl.scrollHeight;
+      const topBefore = itemsEl.scrollTop;
+      if (earlier) {
+        state.items = page.items.slice(0, state.start - from).concat(state.items);
+        state.start = from;
+      } else {
+        state.items = state.items.concat(page.items);
+        state.next = page.next;
+        state.total = page.total;
+      }
+      render();
+      if (earlier) itemsEl.scrollTop = topBefore + (itemsEl.scrollHeight - heightBefore); // same songs stay in view
+    } else {
+      render();
     }
   }
 
+  // Everything drawn from the queue answer; the same answer isn't drawn twice.
+  const drawn = (s) => (s && !s.error
+    ? JSON.stringify([s.start, s.next, s.total, s.currentTrackNo, s.shuffleOn, s.coordinator, s.items.map((i) => [i.uri, i.title, i.artist, i.albumArtUrl])])
+    : null);
+
   async function refresh() {
-    if (!room) return;
-    // Extent-preserving: a live-event refresh keeps as many pages
-    // loaded as the user had expanded to via Load More, instead of
-    // collapsing back to the first 200.
-    const keep = state && state.items ? Math.max(200, state.items.length) : 200;
-    let next = await qapi(roomPath('/queue'));
-    while (!next.error && next.items && next.items.length < Math.min(keep, next.total)) {
-      const more = await qapi(roomPath(`/queue?start=${next.items.length}`));
-      if (more.error || !more.items || more.items.length === 0) break;
-      next.items = next.items.concat(more.items);
+    if (!room || editsPending > 0) return;
+    if (drag) { drag.refreshAfter = true; return; } // the dragged song has to stay in the list
+    refreshSeq += 1;
+    const seq = refreshSeq;
+    const where = roomPath('/queue');
+    const before = state && !state.error ? state : null;
+    // As much as is on screen now, instead of collapsing back to one page.
+    let next = await fetchRange(where, before ? before.start : 0, before ? before.start + before.items.length : 1);
+    if (seq !== refreshSeq) return;
+    // The song that's playing is somewhere else: start a little before it.
+    const cur = next.error ? 0 : next.currentTrackNo;
+    const browsing = Date.now() - lastTouchAt < 20000;
+    if (cur > 0 && (cur <= next.start || cur > next.next) && !browsing) {
+      const around = await fetchRange(where, Math.max(0, cur - 21), cur);
+      if (seq !== refreshSeq) return;
+      if (!around.error) next = around;
     }
-    state = next;
-    if (titleEl) {
-      const where = state && state.coordinator && state.coordinator !== room
-        ? `${titleCase(room)} (Group: ${titleCase(state.coordinator)})`
-        : titleCase(room);
-      // Hardware-observed on S2: enabling shuffle physically reorders
-      // Q:0 into the play order (and disabling restores the original
-      // order), so the list below IS the play order. The label marks
-      // the mode either way.
-      const shuffleTag = state && state.shuffleOn ? ' \u00b7 Shuffle On' : '';
-      titleEl.textContent = `Up Next on ${where}${shuffleTag}`;
+    if (drag) { drag.refreshAfter = true; return; }
+    // One missed answer is no reason to throw a good list away.
+    if (next.error && before) return;
+    const moved = !before || before.currentTrackNo !== next.currentTrackNo || before.start !== next.start;
+    // The rows on screen belong to the items in `state`: the same answer again
+    // must not replace those, or every tap would be for a song it can't find.
+    if (!before || drawn(before) !== drawn(next)) {
+      state = next;
+      render();
     }
-    render();
+    if (moved && !browsing) showCurrent();
+  }
+
+  function showCurrent() {
+    const row = itemsEl.querySelector('.is-current');
+    if (!row || drag) return;
+    const list = itemsEl.getBoundingClientRect();
+    const own = row.getBoundingClientRect();
+    itemsEl.scrollTop += own.top - list.top - (list.height - own.height) / 2;
   }
 
   // Kept for compatibility with anything still calling open()/close().
@@ -256,54 +399,75 @@ const QueuePanel = (() => {
   function close() { activateSourcesTab(); }
 
   // ---------------- Drag reorder ----------------
-  let dragState = null; // { fromTrackNo, li, hoverLi, hoverTrackNo }
+  // Drop on a row: goes above it; on the lower half of the last row: below.
+  let drag = null; // { item, li, id, y, x, over, below, frame, renderAfter, refreshAfter }
 
-  function clearDragVisuals() {
-    if (!dragState) return;
-    dragState.li.classList.remove('is-dragging');
-    if (dragState.hoverLi) dragState.hoverLi.classList.remove('is-drop-target');
-  }
-
-  function beginDrag(e, li, trackNo) {
+  function beginDrag(e, li, item) {
+    if (drag) return;
     e.preventDefault();
     e.stopPropagation();
-    dragState = { fromTrackNo: trackNo, li, hoverLi: null, hoverTrackNo: null };
+    drag = { item, li, id: e.pointerId, x: e.clientX, y: e.clientY, over: null, below: false, renderAfter: false, refreshAfter: false };
     li.classList.add('is-dragging');
-    const onMove = (ev) => {
-      if (!dragState) return;
-      const el = document.elementFromPoint(ev.clientX, ev.clientY);
-      const target = el && el.closest ? el.closest('.queuepanel__item') : null;
-      if (dragState.hoverLi && dragState.hoverLi !== target) {
-        dragState.hoverLi.classList.remove('is-drop-target');
-        dragState.hoverLi = null;
-        dragState.hoverTrackNo = null;
-      }
-      if (target && target !== dragState.li) {
-        dragState.hoverLi = target;
-        dragState.hoverTrackNo = parseInt(target.dataset.trackNo, 10) || null;
-        target.classList.add('is-drop-target');
-      }
-    };
-    const onUp = async () => {
-      document.removeEventListener('pointermove', onMove);
-      document.removeEventListener('pointerup', onUp);
-      const drop = dragState && dragState.hoverTrackNo;
-      const from = dragState && dragState.fromTrackNo;
-      clearDragVisuals();
-      dragState = null;
-      // insertBefore uses original (pre-removal) indexing, same as the
-      // arrows; dropping onto yourself or the row right below you is a
-      // no-op.
-      if (drop && from && drop !== from && drop !== from + 1) {
-        await qapi(roomPath('/queue/move'), {
-          method: 'POST',
-          body: JSON.stringify({ from, insertBefore: drop })
-        });
-        await refresh();
-      }
-    };
-    document.addEventListener('pointermove', onMove);
-    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointermove', onDragMove);
+    document.addEventListener('pointerup', endDrag);
+    document.addEventListener('pointercancel', endDrag);
+    drag.frame = requestAnimationFrame(dragScroll);
+  }
+
+  function markTarget() {
+    const el = document.elementFromPoint(drag.x, drag.y);
+    let target = el && el.closest ? el.closest('.queuepanel__item') : null;
+    if (target === drag.li || !itemsEl.contains(target)) target = null;
+    let below = false;
+    if (target && state.items[state.items.length - 1] === target._item) {
+      const rect = target.getBoundingClientRect();
+      below = drag.y > rect.top + rect.height / 2;
+    }
+    if (target === drag.over && below === drag.below) return;
+    if (drag.over) drag.over.classList.remove('is-drop-target', 'is-drop-below');
+    drag.over = target;
+    drag.below = below;
+    if (target) target.classList.add(below ? 'is-drop-below' : 'is-drop-target');
+  }
+
+  function onDragMove(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    markTarget();
+  }
+
+  // Near the top or bottom edge the list scrolls along.
+  function dragScroll() {
+    if (!drag) return;
+    const list = itemsEl.getBoundingClientRect();
+    const EDGE = 48;
+    let by = 0;
+    if (drag.y < list.top + EDGE) by = -Math.ceil((list.top + EDGE - drag.y) / 6);
+    else if (drag.y > list.bottom - EDGE) by = Math.ceil((drag.y - list.bottom + EDGE) / 6);
+    if (by) {
+      itemsEl.scrollTop += Math.max(-16, Math.min(16, by));
+      markTarget();
+    }
+    drag.frame = requestAnimationFrame(dragScroll);
+  }
+
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const d = drag;
+    drag = null;
+    document.removeEventListener('pointermove', onDragMove);
+    document.removeEventListener('pointerup', endDrag);
+    document.removeEventListener('pointercancel', endDrag);
+    cancelAnimationFrame(d.frame);
+    d.li.classList.remove('is-dragging');
+    if (d.over) d.over.classList.remove('is-drop-target', 'is-drop-below');
+    lastTouchAt = Date.now();
+    if (e.type === 'pointerup' && d.over && state && !state.error && state.items.includes(d.item) && state.items.includes(d.over._item)) {
+      moveItem(d.item, rowOf(d.over._item) + (d.below ? 1 : 0));
+    }
+    if (d.renderAfter) render();
+    if (d.refreshAfter) scheduleRefresh();
   }
 
   // Debounced external refresh -- queue events can arrive in bursts
@@ -314,35 +478,56 @@ const QueuePanel = (() => {
     refreshTimer = setTimeout(refresh, 400);
   }
 
-  function handleQueueChanged() { scheduleRefresh(); }
-  function handleNowPlayingChanged() { scheduleRefresh(); }
+  // Only for the room on screen, or the one leading its group: every other
+  // room's song changes used to reload this list too.
+  function concernsUs(name) {
+    return !name || !state || state.error || name === room || name === state.coordinator;
+  }
+  function handleQueueChanged(name) { if (concernsUs(name)) scheduleRefresh(); }
+  function handleNowPlayingChanged(name) { if (concernsUs(name)) scheduleRefresh(); }
 
   // ---------------- Play Now / Next / Add action sheet ----------------
 
+  let sheetSeq = 0;
+  let actionBusy = false;
+
   function showActions(payload) {
+    sheetSeq += 1;
+    actionBusy = false;
     actionsPayload = payload;
     actionsLabel.textContent = payload.label || '';
     actions.style.display = 'flex';
   }
 
   function hideActions() {
+    sheetSeq += 1;
     actions.style.display = 'none';
     actionsPayload = null;
   }
 
+  function describeQueued(result, mode) {
+    const n = (v) => Number(v).toLocaleString();
+    if (result.capped) return `${mode === 'now' ? 'Playing' : 'Adding'} the first ${n(result.queued)} of ${n(result.total)} songs`;
+    if (result.background) return `Adding ${n(result.queued)} songs \u2713`;
+    return `Queued ${n(result.queued)} song${result.queued === 1 ? '' : 's'} \u2713`;
+  }
+
   async function runAction(mode) {
-    if (!actionsPayload) return;
+    if (!actionsPayload || actionBusy) return;
+    actionBusy = true;
+    const seq = sheetSeq;
     const { room: r, uri, metadata, containerId } = actionsPayload;
     actionsLabel.textContent = 'Working\u2026';
     const result = await qapi(`/api/sonos/room/${encodeURIComponent(r)}/queue/add`, {
       method: 'POST',
       body: JSON.stringify({ mode, uri, metadata, containerId })
     });
-    actionsLabel.textContent = result.error
-      ? `Couldn't queue that (${result.error})`
-      : `Queued ${result.queued} track${result.queued === 1 ? '' : 's'} \u2713`;
-    setTimeout(hideActions, result.error ? 2200 : 700);
     if (isOpen()) scheduleRefresh();
+    if (seq !== sheetSeq) return; // closed, or opened for another song
+    actionsLabel.textContent = result.error
+      ? `Couldn't queue that${/nothing playable/.test(result.error) ? ': there is nothing playable in it' : ''}`
+      : describeQueued(result, mode);
+    setTimeout(() => { if (seq === sheetSeq) hideActions(); }, result.error || result.capped ? 2500 : 900);
   }
 
   // ---------------- Wiring ----------------
@@ -350,23 +535,31 @@ const QueuePanel = (() => {
   if (tabQueue) tabQueue.addEventListener('click', activateQueueTab);
   if (tabSources) tabSources.addEventListener('click', activateSourcesTab);
   if (clearBtn) {
-    clearBtn.addEventListener('click', async () => {
-      if (!window.confirm('Clear the whole queue?')) return;
-      await qapi(roomPath('/queue/clear'), { method: 'POST' });
-      await refresh();
+    clearBtn.addEventListener('click', () => {
+      if (!room) return;
+      const where = roomPath('/queue/clear');
+      SonosView.confirm('Clear the whole queue?', async () => {
+        const result = await qapi(where, { method: 'POST' });
+        if (result.error) notice("Couldn't clear the queue.");
+        else state = null;
+        await refresh();
+      });
     });
   }
   if (saveBtn) {
-    saveBtn.addEventListener('click', () => window.PasscodeLock.require(async () => {
-      const title = window.prompt('Save queue as playlist named:');
-      if (!title || !title.trim()) return;
-      const result = await qapi(roomPath('/save-queue'), {
-        method: 'POST',
-        body: JSON.stringify({ title: title.trim() })
+    saveBtn.addEventListener('click', () => window.PasscodeLock.require(() => {
+      if (!room) return;
+      const where = roomPath('/save-queue');
+      SonosView.askName('Save queue as playlist', `${titleCase(room)} queue`, 'Save', async (title) => {
+        const result = await qapi(where, { method: 'POST', body: JSON.stringify({ title }) });
+        if (result.error) throw new Error(result.error);
+        notice(`Saved "${title}"`);
       });
-      window.alert(result.error ? `Couldn't save: ${result.error}` : `Saved "${title.trim()}"`);
     }));
   }
+  ['pointerdown', 'wheel', 'touchmove'].forEach((type) => {
+    itemsEl.addEventListener(type, () => { lastTouchAt = Date.now(); }, { passive: true });
+  });
   if (actions) {
     actions.addEventListener('click', (e) => { if (e.target === actions) hideActions(); });
     actions.querySelectorAll('.queueactions__btn[data-mode]').forEach((btn) => {
@@ -378,7 +571,7 @@ const QueuePanel = (() => {
     if (e.key === 'Escape' && actions && actions.style.display !== 'none') hideActions();
   });
 
-  return { open, close, refreshIfOpen: scheduleRefresh, handleQueueChanged, handleNowPlayingChanged, handleRoomFocused, showActions };
+  return { open, close, isOpen, hideActions, refreshIfOpen: scheduleRefresh, handleQueueChanged, handleNowPlayingChanged, handleRoomFocused, showActions };
 })();
 
 window.QueuePanel = QueuePanel;

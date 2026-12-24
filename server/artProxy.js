@@ -34,6 +34,7 @@ const axios = require('axios');
 const debugLog = require('./debugLog');
 const localLibrary = require('./localLibrary');
 const localScanner = require('./localScanner');
+const thumbs = require('./thumbs');
 
 const SPEAKER_PORT = '1400';
 // Speaker paths that serve images. getaa is the album-art extractor;
@@ -608,9 +609,18 @@ async function handleRequest(req, res) {
       res.setHeader('Cache-Control', 'public, max-age=300');
       return res.status(404).end();
     }
-    res.setHeader('Content-Type', entry.type);
     res.setHeader('Cache-Control', BROWSER_CACHE_HEADER);
     res.setHeader('X-Art-Cache', entry.source);
+    const small = await thumbs.get(`${parsed.key}\n${hashKey(entry.buf)}`, thumbs.widthOf(req.query), () => entry.buf);
+    if (small) {
+      return res.sendFile(small, { dotfiles: 'allow', cacheControl: false }, (err) => {
+        if (!err || res.headersSent) return;
+        thumbs.forget(small);
+        res.setHeader('Content-Type', entry.type);
+        res.end(entry.buf);
+      });
+    }
+    res.setHeader('Content-Type', entry.type);
     return res.end(entry.buf);
   } catch (err) {
     debugLog.warn('art', `art proxy error: ${err.message}`);

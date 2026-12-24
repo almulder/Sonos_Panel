@@ -232,10 +232,11 @@ const RefreshControls = (() => {
           continue;
         }
         const total = last.totalTracksInLibrary.toLocaleString();
-        if (!last.tracksAdded && !last.tracksRemoved) return { line: `Local Library: no changes (${total} tracks)` };
+        if (!last.tracksAdded && !last.tracksRemoved && !last.tracksUpdated) return { line: `Local Library: no changes (${total} tracks)` };
         const parts = [];
         if (last.tracksAdded) parts.push(`${last.tracksAdded.toLocaleString()} added`);
         if (last.tracksRemoved) parts.push(`${last.tracksRemoved.toLocaleString()} removed`);
+        if (last.tracksUpdated) parts.push(`${last.tracksUpdated.toLocaleString()} updated`);
         return { line: `Local Library: ${parts.join(', ')} (${total} tracks)` };
       }
       // Short enough for the badge on the button.

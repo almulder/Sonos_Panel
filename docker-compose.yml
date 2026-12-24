@@ -37,6 +37,12 @@ services:
       # mapping/translation), the app listens directly on whatever
       # port you set here.
       - PORT=3000
+      # s2 (default) or s1, for the older generation of speakers. One
+      # container controls one generation.
+      # - SONOS_SYSTEM=s1
+      # A 4-digit code for deleting playlists, changing groups and the
+      # like. Blank/unset = no code.
+      # - PASSCODE=1234
       # Accent color (hex) used throughout the UI and the idle
       # screensaver's color-cycle animation. Any hex color works --
       # variations are derived from it automatically.
@@ -49,8 +55,11 @@ services:
       # to play.
       # - PUBLIC_BASE_URL=http://10.1.10.25:3000
       # Local Music Library scheduled rescans -- daily@HH:MM or
-      # weekly@DAY@HH:MM (days mon-sun), in the TZ below. A rescan also
-      # always runs at container start. Blank/unset = startup scans only.
+      # weekly@DAY@HH:MM (days mon-sun), in the TZ below. The folder is
+      # also scanned at container start, unless the last scan was less
+      # than 6 hours ago. Blank/unset = startup scans only.
+      # - RESCAN_SCHEDULE=daily@03:30
+      # - TZ=America/Denver
       # Local Music Library only: files Sonos can't play (hi-res FLAC,
       # DSD, Opus...) are converted to FLAC when played, cached in the
       # appdata folder. TRANSCODE=off skips them instead.
@@ -59,15 +68,14 @@ services:
       # Local Music Library only: show your Plex music playlists under
       # Local Library -> Plex Playlists, played from the same files.
       # Plex must read the same music as the /music mount. The token is
-      # your X-Plex-Token (see README -> Plex playlists).
+      # your X-Plex-Token (see README -> Plex playlists). They are also a
+      # source of their own, "Plex".
       # - PLEX_URL=http://10.1.10.25:32400
       # - PLEX_TOKEN=
       # - PLEX_PATH_PREFIX=   # blank = auto-detect
-      # - RESCAN_SCHEDULE=daily@03:30
-      # - TZ=America/Denver
       # Up to three extra tabs, each embedding another local dashboard
       # (Hubitat, Home Assistant, etc.) alongside the built-in Sonos
-      # tab. A tab only shows up if its _URL is set -- leave all four
+      # tab. A tab only shows up if its _URL is set -- leave them all
       # blank/commented out to just run with the single Sonos tab.
       # _ICON accepts an emoji or a full image URL, shown at the start
       # of the tab.

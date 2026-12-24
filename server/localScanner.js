@@ -52,6 +52,7 @@ const fs = require('fs');
 const path = require('path');
 const debugLog = require('./debugLog');
 const localLibrary = require('./localLibrary');
+const localPlaylists = require('./localPlaylists');
 const transcoder = require('./transcoder');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
@@ -215,12 +216,29 @@ function describeSchedule(sched) {
   return `weekly on ${names[sched.dow]} at ${t}`;
 }
 
+// Raise when a scan would read or judge files differently than before: the
+// first start after that always scans (see shouldScanAtStartup).
+const SCAN_REVISION = 1;
+// A restart within this long after a finished scan doesn't scan again.
+const STARTUP_SCAN_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+// A file whose tags can't be read in this time is skipped as unreadable; one
+// damaged file used to be able to keep a scan going for ever.
+const PARSE_TIMEOUT_MS = 60 * 1000;
+function parseFile(mm, abs, options) {
+  let timer;
+  return Promise.race([
+    mm.parseFile(abs, options),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('took too long to read')), PARSE_TIMEOUT_MS); })
+  ]).finally(() => clearTimeout(timer));
+}
+
 // ---------------------------------------------------------------------
 // Module state
 // ---------------------------------------------------------------------
 let db = null;
 let stmts = null;
 let onProgressCb = null;
+let transcodeModeChanged = false;
 let unavailableReason = 'not initialized';
 let schedule = null;
 let scheduleTimer = null;
@@ -232,6 +250,33 @@ let lastScheduleSlot = '';
 // indistinguishable from a hang.
 const PROGRESS_LOG_INTERVAL_MS = 30000;
 let lastProgressLogMs = 0;
+
+// Changes whenever the index does. The browse layer keeps counts and lists
+// for as long as this stays the same, instead of asking the database on
+// every tap whether anything changed. While a scan is writing it moves at
+// most every 30 s, so a long first scan still shows up along the way.
+let libraryVersion = 1;
+let versionBumpedAt = 0;
+function bumpLibraryVersion() {
+  libraryVersion += 1;
+  versionBumpedAt = Date.now();
+}
+function getLibraryVersion() {
+  return libraryVersion;
+}
+let cachedCounts = null;
+function getCounts() {
+  if (!cachedCounts || cachedCounts.version !== libraryVersion) {
+    cachedCounts = {
+      version: libraryVersion,
+      tracks: stmts.countTracks.get().c,
+      incompatible: stmts.countIncompatible.get().c,
+      transcoded: stmts.countTranscoded.get().c
+    };
+  }
+  const { version, ...counts } = cachedCounts;
+  return counts;
+}
 
 const scanState = {
   state: 'idle', // 'idle' | 'enumerating' | 'scanning'
@@ -294,6 +339,9 @@ function init(options) {
     db = new Database(path.join(DATA_DIR, DB_FILENAME));
     // WAL so status/browse reads stay snappy while a scan is writing.
     db.pragma('journal_mode = WAL');
+    // The default 2 MB of cache had every search read the file again.
+    db.pragma('cache_size = -65536');
+    db.pragma('mmap_size = 536870912');
     db.exec(`
       CREATE TABLE IF NOT EXISTS tracks (
         path TEXT PRIMARY KEY,
@@ -341,6 +389,17 @@ function init(options) {
     // v0.21.0: transcode target ("flac:24:48000") for a file Sonos
     // can't play as-is; NULL = plays natively.
     if (!trackCols.includes('transcode')) db.exec('ALTER TABLE tracks ADD COLUMN transcode TEXT');
+    // v0.24.9: when a song first appeared, for Recently Added. The file date
+    // it used before also changes when a file is retagged or converted. What
+    // was here already keeps its file date.
+    if (!trackCols.includes('added_ms')) {
+      db.exec('ALTER TABLE tracks ADD COLUMN added_ms INTEGER');
+      db.exec('UPDATE tracks SET added_ms = mtime_ms');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_added ON tracks(added_ms DESC, path)');
+    // Song search and the A-Z song lists: both columns they look at, already
+    // in the order they are shown.
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_search ON tracks(title COLLATE NOCASE, artist)');
     // The browse layer asks by COALESCE(album_artist, '') and
     // COALESCE(album, ''), which the plain column indexes above can't
     // answer: opening one album read the whole table. The expressions must
@@ -355,9 +414,9 @@ function init(options) {
       touchTrack: db.prepare('UPDATE tracks SET generation = ? WHERE path = ?'),
       upsertTrack: db.prepare(`
         INSERT INTO tracks (path, mtime_ms, size, generation, title, artist, album_artist, album,
-                            composer, genre, track_no, disc_no, year, duration_s, mime, embedded_art, art, transcode)
+                            composer, genre, track_no, disc_no, year, duration_s, mime, embedded_art, art, transcode, added_ms)
         VALUES (@path, @mtime_ms, @size, @generation, @title, @artist, @album_artist, @album,
-                @composer, @genre, @track_no, @disc_no, @year, @duration_s, @mime, @embedded_art, @art, @transcode)
+                @composer, @genre, @track_no, @disc_no, @year, @duration_s, @mime, @embedded_art, @art, @transcode, @added_ms)
         ON CONFLICT(path) DO UPDATE SET
           mtime_ms=excluded.mtime_ms, size=excluded.size, generation=excluded.generation,
           title=excluded.title, artist=excluded.artist, album_artist=excluded.album_artist,
@@ -380,6 +439,9 @@ function init(options) {
       keepTracksUnder: db.prepare("UPDATE tracks SET generation = ? WHERE path >= ? || '/' AND path < ? || '0'"),
       keepIncompatibleUnder: db.prepare("UPDATE incompatible SET generation = ? WHERE path >= ? || '/' AND path < ? || '0'"),
       deleteMeta: db.prepare('DELETE FROM meta WHERE key = ?'),
+      staleTracks: db.prepare('SELECT path, title, artist, album, duration_s, added_ms FROM tracks WHERE generation <> ?'),
+      trackDetails: db.prepare('SELECT path, title, artist, album, duration_s FROM tracks WHERE path = ?'),
+      setAdded: db.prepare('UPDATE tracks SET added_ms = ? WHERE path = ?'),
       deleteStaleTracks: db.prepare('DELETE FROM tracks WHERE generation <> ?'),
       deleteStaleIncompatible: db.prepare('DELETE FROM incompatible WHERE generation <> ?'),
       countTracks: db.prepare('SELECT COUNT(*) AS c FROM tracks'),
@@ -400,6 +462,7 @@ function init(options) {
     const prevModeRow = stmts.getMeta.get('transcodeMode');
     const prevMode = prevModeRow ? prevModeRow.value : 'off';
     if (prevMode !== transcodeMode) {
+      transcodeModeChanged = true;
       if (transcodeMode === 'on') {
         const n = db.prepare('DELETE FROM incompatible').run().changes;
         if (n) debugLog.info('scanner', `Transcoding is now on: re-checking ${n} previously incompatible file(s) on this scan`);
@@ -505,6 +568,7 @@ function commitBatch(generation, force) {
   });
   txn(ops);
   scanState.batches += 1;
+  if (Date.now() - versionBumpedAt > 30000 && ops.some((op) => op.kind === 'track')) bumpLibraryVersion();
   emitProgress({});
 }
 
@@ -561,6 +625,7 @@ function dirOf(rel) {
   return rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
 }
 
+const coversWritten = new Map(); // folder -> cache file, for the scan that is running
 function resolveArtInline(rel, common) {
   const dir = dirOf(rel);
   const folderArt = localLibrary.findFolderArt(dir);
@@ -569,8 +634,12 @@ function resolveArtInline(rel, common) {
   if (pics.length > 0) {
     // forceWrite: this only runs for NEW or CHANGED files, so the
     // freshly parsed picture wins over any previously cached one.
-    const cached = ensureEmbeddedArtCached(dir, pics[0], true);
-    if (cached) return `e:${cached}`;
+    // Once per folder and scan: every song of an album carries the same one.
+    const cached = coversWritten.get(dir) || ensureEmbeddedArtCached(dir, pics[0], true);
+    if (cached) {
+      coversWritten.set(dir, cached);
+      return `e:${cached}`;
+    }
   }
   return '';
 }
@@ -580,6 +649,8 @@ function firstOrJoin(value) {
   return value || null;
 }
 
+let newPaths = []; // songs this scan added
+let firstScan = false;
 async function processFile(rel, generation, mm) {
   const abs = path.join(path.resolve(localLibrary.MUSIC_DIR), rel);
   let stat;
@@ -608,7 +679,7 @@ async function processFile(rel, generation, mm) {
   let meta = null;
   let verdict;
   try {
-    meta = await mm.parseFile(abs, { duration: true });
+    meta = await parseFile(mm, abs, { duration: true });
     verdict = evaluateCompatibility(ext, meta.format);
   } catch (err) {
     verdict = { ok: false, unreadable: true, reason: `unreadable (${err.message})` };
@@ -632,6 +703,7 @@ async function processFile(rel, generation, mm) {
   const format = (meta && meta.format) || {};
   const guessed = localLibrary.describeTrack(rel);
   scanState.indexed += 1;
+  if (!existing) newPaths.push(rel);
   pendingOps.push({
     kind: 'track',
     row: {
@@ -652,7 +724,10 @@ async function processFile(rel, generation, mm) {
       mime: transcode ? 'audio/flac' : localLibrary.contentTypeFor(rel),
       embedded_art: common.picture && common.picture.length > 0 ? 1 : 0,
       art: resolveArtInline(rel, common),
-      transcode
+      transcode,
+      // Only used for a new song. On the very first scan everything is new,
+      // so the file dates say more.
+      added_ms: firstScan ? Math.round(stat.mtimeMs) : generation
     }
   });
 }
@@ -732,7 +807,7 @@ async function resolveArtPass(mm, unreadable) {
       }
       if (!cachedFile && d.embeddedSample) {
         try {
-          const meta = await mm.parseFile(path.join(path.resolve(localLibrary.MUSIC_DIR), d.embeddedSample));
+          const meta = await parseFile(mm, path.join(path.resolve(localLibrary.MUSIC_DIR), d.embeddedSample));
           const pics = (meta.common && meta.common.picture) || [];
           if (pics.length > 0) {
             cachedFile = ensureEmbeddedArtCached(dir, pics[0], false);
@@ -812,6 +887,44 @@ function guardAgainstVanishedMusic(generation, rowsBefore) {
   throw new Error(`${shrink.toLocaleString()} of ${tracksBefore.toLocaleString()} tracks are missing from the music folder; nothing was removed. Check the share, or refresh again if you deleted them`);
 }
 
+// A song that was renamed, moved or replaced by another file type looks like
+// one song gone and another one added. Pairs them up, so Local Playlists
+// (which remember songs by file) keep the song, and it doesn't show up as
+// newly added. Only when there is no doubt: the same folder and name with
+// another ending, or the same title, artist, album and length -- one of each.
+function followMovedFiles(generation) {
+  if (newPaths.length === 0) return;
+  const stale = stmts.staleTracks.all(generation);
+  if (stale.length === 0) return;
+  const added = newPaths.map((p) => stmts.trackDetails.get(p)).filter(Boolean);
+  const byName = (t) => t.path.replace(/\.[^./]+$/, '').toLowerCase();
+  const byTags = (t) => (t.title && t.artist ? JSON.stringify([t.title, t.artist, t.album, t.duration_s]).toLowerCase() : null);
+  const pairs = [];
+  const used = new Set();
+  for (const keyOf of [byName, byTags]) {
+    const index = (list) => {
+      const map = new Map();
+      list.filter((t) => !used.has(t.path)).forEach((t) => {
+        const key = keyOf(t);
+        if (key) map.set(key, map.has(key) ? null : t); // null: more than one, no telling which
+      });
+      return map;
+    };
+    const to = index(added);
+    index(stale).forEach((old, key) => {
+      const now = to.get(key);
+      if (!old || !now) return;
+      used.add(old.path);
+      used.add(now.path);
+      pairs.push({ from: old.path, to: now.path, added: old.added_ms });
+    });
+  }
+  if (pairs.length === 0) return;
+  db.transaction(() => pairs.forEach((p) => stmts.setAdded.run(p.added, p.to)))();
+  const inPlaylists = localPlaylists.remapPaths(pairs);
+  debugLog.info('scanner', `${pairs.length} song(s) were renamed, moved or replaced${inPlaylists ? `; ${inPlaylists} Local Playlist entr${inPlaylists === 1 ? 'y' : 'ies'} followed` : ''}`);
+}
+
 // ---------------------------------------------------------------------
 // startScan -- kicks off a scan in the background and returns
 // immediately. Only one scan runs at a time.
@@ -836,12 +949,25 @@ function startScan(reason) {
   scanState.lastError = null;
   runScan().catch((err) => {
     pendingOps = [];
+    bumpLibraryVersion();
     scanState.lastError = err.message;
     scanState.state = 'idle';
     debugLog.error('scanner', `scan failed: ${err.message}`);
     emitProgress({ failed: true });
   });
   return { ok: true, started: true, reason: scanState.reason };
+}
+
+// A restart right after a scan has nothing to find: going through hundreds of
+// thousands of files again took minutes each time. Scans anyway when the last
+// one is old, didn't finish, or was made by a version that judged differently.
+function shouldScanAtStartup() {
+  if (!db) return false;
+  const last = scanState.lastScan;
+  if (!last || last.revision !== SCAN_REVISION || !(last.totalTracksInLibrary > 0)) return true;
+  if (stmts.getMeta.get('scanUnfinished') || transcodeModeChanged) return true;
+  const age = Date.now() - Date.parse(last.finishedAt);
+  return !(age >= 0 && age < STARTUP_SCAN_MAX_AGE_MS);
 }
 
 async function runScan() {
@@ -854,6 +980,10 @@ async function runScan() {
   const mm = require('music-metadata');
   const generation = Date.now();
   const tracksBefore = stmts.countTracks.get().c;
+  newPaths = [];
+  coversWritten.clear();
+  firstScan = tracksBefore === 0;
+  stmts.setMeta.run('scanUnfinished', '1');
 
   // Fresh look at folder images every scan (see clearFolderArtCache).
   localLibrary.clearFolderArtCache();
@@ -869,8 +999,9 @@ async function runScan() {
   emitProgress({});
 
   let nextIndex = 0;
+  let failed = null;
   const worker = async () => {
-    for (;;) {
+    while (!failed) {
       const i = nextIndex;
       nextIndex += 1;
       if (i >= files.length) return;
@@ -884,7 +1015,10 @@ async function runScan() {
       }
     }
   };
-  await Promise.all(Array.from({ length: PARSE_CONCURRENCY }, () => worker()));
+  // When one worker fails the others stop too, before the scan counts as
+  // over: left running, they wrote into the next one.
+  await Promise.all(Array.from({ length: PARSE_CONCURRENCY }, () => worker().catch((err) => { failed = failed || err; })));
+  if (failed) throw failed;
   commitBatch(generation, true);
 
   for (const dir of unreadable) {
@@ -892,17 +1026,24 @@ async function runScan() {
     stmts.keepIncompatibleUnder.run(generation, dir, dir);
   }
   guardAgainstVanishedMusic(generation, tracksBefore);
+  followMovedFiles(generation);
   const removedTracks = stmts.deleteStaleTracks.run(generation).changes;
   const removedIncompatible = stmts.deleteStaleIncompatible.run(generation).changes;
+  bumpLibraryVersion();
   const artPass = await resolveArtPass(mm, unreadable);
+  localPlaylists.repairPaths();
   writeIncompatibleFile();
 
   // Tracks are rows keyed by file, so new files are whatever the count
   // grew by once the removed ones are put back. The panel's refresh
   // button reports these two.
+  bumpLibraryVersion();
   const tracksAfter = stmts.countTracks.get().c;
+  const tracksAdded = Math.max(0, tracksAfter - tracksBefore + removedTracks);
   scanState.lastScan = {
-    tracksAdded: Math.max(0, tracksAfter - tracksBefore + removedTracks),
+    revision: SCAN_REVISION,
+    tracksAdded,
+    tracksUpdated: Math.max(0, scanState.indexed - tracksAdded),
     tracksRemoved: removedTracks,
     finishedAt: new Date().toISOString(),
     reason: scanState.reason,
@@ -917,6 +1058,9 @@ async function runScan() {
     totalTracksInLibrary: stmts.countTracks.get().c
   };
   stmts.setMeta.run('lastScan', JSON.stringify(scanState.lastScan));
+  stmts.deleteMeta.run('scanUnfinished');
+  newPaths = [];
+  coversWritten.clear();
   scanState.state = 'idle';
   scanState.reason = null;
   debugLog.info('scanner', `Scan complete in ${scanState.lastScan.durationSeconds}s: ${scanState.lastScan.totalTracksInLibrary} tracks indexed (${scanState.lastScan.transcoded} converted on play), ${scanState.lastScan.incompatible} incompatible, ${scanState.lastScan.skippedUnchanged} unchanged, ${scanState.lastScan.removed} removed.`);
@@ -955,11 +1099,7 @@ function getStatus() {
     batches: scanState.batches,
     lastError: scanState.lastError,
     lastScan: scanState.lastScan,
-    counts: {
-      tracks: stmts.countTracks.get().c,
-      incompatible: stmts.countIncompatible.get().c,
-      transcoded: stmts.countTranscoded.get().c
-    },
+    counts: getCounts(),
     schedule: describeSchedule(schedule),
     incompatibleListFile: path.join(DATA_DIR, INCOMPATIBLE_FILENAME)
   };
@@ -1023,6 +1163,9 @@ function getIncompatibleList() {
 module.exports = {
   init,
   startScan,
+  shouldScanAtStartup,
+  getLibraryVersion,
+  bumpLibraryVersion,
   getDatabase,
   getStatus,
   getIncompatibleList,

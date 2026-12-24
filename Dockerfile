@@ -18,14 +18,19 @@ WORKDIR /app
 
 # Install dependencies first (separately from copying the rest of the
 # source) so Docker can cache this layer -- rebuilds after a code-only
-# change don't need to re-run npm install.
-COPY package.json package-lock.json* ./
-RUN npm install --omit=dev --no-audit --no-fund
+# change don't need to re-run it. npm ci: exactly the versions in the
+# lock file, the ones that were tested.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 COPY server/ ./server/
 COPY public/ ./public/
 COPY data/ ./data/
 
+ENV NODE_ENV=production
+# File reads run on these threads. A library scan can keep Node's usual four
+# busy, and the songs being streamed to the speakers need some too.
+ENV UV_THREADPOOL_SIZE=12
 ENV PORT=3000
 # Accent color (hex) used throughout the UI and the idle screensaver's
 # color-cycle animation. Override to customize -- see README.md.
@@ -62,7 +67,7 @@ ENV MUSIC_DIR=/music
 ENV PUBLIC_BASE_URL=""
 # Scheduled library rescans: "daily@HH:MM" or "weekly@DAY@HH:MM"
 # (days mon-sun), evaluated in TZ. Blank = rescan only at container
-# start (which always happens when a Music Path is mounted).
+# start (unless the last scan was less than 6 hours ago).
 ENV RESCAN_SCHEDULE=""
 # Converting files Sonos can't play (needs ffmpeg, installed above).
 # TRANSCODE=off skips them instead; the cache lives under DATA_DIR.
@@ -73,5 +78,9 @@ ENV PLEX_URL=""
 ENV PLEX_TOKEN=""
 ENV PLEX_PATH_PREFIX=""
 EXPOSE 3000
+
+# Shows in Docker/Unraid whether the panel answers.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
+    CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT||3000}/api/config`).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 
 CMD ["node", "server/index.js"]

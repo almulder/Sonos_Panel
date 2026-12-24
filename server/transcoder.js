@@ -334,5 +334,7 @@ module.exports = {
   getStatus,
   TRANSCODE_ONLY_EXTENSIONS,
   // exported for direct testing
-  ffmpegArgs
+  ffmpegArgs,
+  FFMPEG,
+  hasFfmpeg: () => !!detectFfmpeg()
 };

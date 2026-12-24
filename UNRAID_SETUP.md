@@ -1,6 +1,6 @@
 # Unraid Setup Guide — Sonos Panel
 
-This container needs to sit on your real LAN with its own IP address for Sonos speaker discovery (SSDP multicast) to work. Regular Docker bridge networking silently blocks discovery, and host networking makes the WebUI port unreliable — a fixed IP on an ipvlan `br0` network solves both problems at once.
+This container needs to sit on your real LAN with its own IP address for Sonos speaker discovery (SSDP multicast) to work. Regular Docker bridge networking silently blocks discovery. Host networking works too (it's what the compose file in the README uses), but then the panel shares Unraid's own address and needs a free port there — a fixed IP on an ipvlan `br0` network avoids that, and is what this guide sets up.
 
 ## 1. Set up br0 (one-time, only if you don't already have it)
 
@@ -13,7 +13,7 @@ This container needs a `br0` network using **ipvlan** mode. If you already run o
 
 ## 2. Install the template
 
-1. Copy `unraid-template.xml` into `/boot/config/plugins/dockerMan/templates-user/` on your Unraid flash share
+1. Copy `templates/sonos-panel.xml` from this repository into `/boot/config/plugins/dockerMan/templates-user/` on your Unraid flash share
 2. In the Unraid web UI, go to **Docker → Add Container**
 3. Select the **Sonos_Panel** template from the dropdown
 
@@ -24,7 +24,7 @@ This container needs a `br0` network using **ipvlan** mode. If you already run o
 - **AppData Config Path**: defaults to `/mnt/user/appdata/Sonos_Panel` — change if you want config stored elsewhere
 - **Music Path** *(optional)*: point this at a folder of music files on this server (e.g. `/mnt/user/Media/Music`) to enable the Local Music Library — the panel streams your files straight to the speakers, with no Sonos 65,000-song index limit. Leave blank to skip the feature entirely. The mount is read-only; the panel never touches your files. Enter the **Linux path** (use the folder-picker button), not a Windows `\\SERVER\share` path — UNC paths are Windows syntax and don't work inside a Linux container.
 - **Public Base URL** *(optional)*: leave blank. It auto-detects the container's fixed `br0` IP, which is exactly what the speakers need. Only set it if local music files fail to play.
-- **Plex URL** / **Plex Token** *(optional, needs a Music Path)*: show your Plex music playlists under Local Library -> Plex Playlists. Plex must use the same music files as the Music Path. See [Plex playlists](README.md#plex-playlists) for finding the token.
+- **Plex URL** / **Plex Token** *(optional, needs a Music Path)*: show your Plex music playlists as their own source, **Plex**. Plex must use the same music files as the Music Path. See [Plex playlists](README.md#plex-playlists) for finding the token.
 - Leave the advanced port/data-dir settings at their defaults unless you know you need to change them
 
 ### Music on a different machine?
@@ -43,6 +43,6 @@ No port number needed. The WebUI button in Unraid's Docker tab will also open th
 
 ## Troubleshooting
 
-- **Speakers don't show up**: double check the container is actually on the custom network (not host or bridge) and that the fixed IP doesn't conflict with another device
+- **Speakers don't show up**: double check the container is actually on the custom network (not bridge) and that the fixed IP doesn't conflict with another device
 - **Can't reach the IP at all**: confirm the IP is actually free — try pinging it before assigning
 - **Template shows blank fields when selected**: re-copy the XML file, avoiding Windows-based copy tools that may alter line endings/encoding — copying via the Unraid terminal directly is most reliable

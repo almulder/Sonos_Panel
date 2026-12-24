@@ -26,10 +26,9 @@ const PasscodeLock = (() => {
   let entry = '';
   let verifying = false;
 
-  fetch('/api/config')
-    .then((r) => r.json())
-    .then((cfg) => { enabled = !!cfg.passcodeEnabled; })
-    .catch(() => {});
+  // Set by app.js from the server's settings, also after a reconnect: a
+  // screen that was open when the code was switched on used to stay unlocked.
+  function setEnabled(on) { enabled = !!on; }
 
   function bump() { lastActivity = Date.now(); }
   document.addEventListener('pointerdown', bump, true);
@@ -52,7 +51,9 @@ const PasscodeLock = (() => {
     overlay.style.display = 'flex';
   }
 
+  let attempt = 0; // closing the pad voids the answer still on its way
   function close() {
+    attempt += 1;
     overlay.style.display = 'none';
     pending = null;
     entry = '';
@@ -61,6 +62,7 @@ const PasscodeLock = (() => {
   async function submit() {
     if (verifying) return;
     verifying = true;
+    const mine = attempt;
     msgEl.textContent = '\u2026';
     try {
       const res = await fetch('/api/panel/verify-passcode', {
@@ -69,6 +71,7 @@ const PasscodeLock = (() => {
         body: JSON.stringify({ code: entry })
       });
       const data = await res.json();
+      if (mine !== attempt) { verifying = false; return; }
       if (data.ok) {
         unlocked = true;
         bump();
@@ -78,7 +81,9 @@ const PasscodeLock = (() => {
       } else {
         entry = '';
         renderDots();
-        msgEl.textContent = 'Wrong code \u2014 try again';
+        msgEl.textContent = data.retryAfterSeconds
+          ? `Too many tries \u2014 wait ${data.retryAfterSeconds} seconds`
+          : 'Wrong code \u2014 try again';
         msgEl.classList.add('is-error');
       }
     } catch (err) {
@@ -127,7 +132,9 @@ const PasscodeLock = (() => {
     open();
   }
 
-  return { require: requireUnlock };
+  const isOpen = () => !!pending;
+
+  return { require: requireUnlock, close, setEnabled, isOpen };
 })();
 
 window.PasscodeLock = PasscodeLock;

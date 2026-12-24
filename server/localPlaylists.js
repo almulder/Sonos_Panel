@@ -63,6 +63,8 @@ function init(database, helpers) {
   db = database;
   trackItemFn = helpers.trackItem;
   artUrlFn = helpers.artUrl;
+  if (helpers.libraryVersion) libraryVersionFn = helpers.libraryVersion;
+  repairPaths();
   const n = db.prepare('SELECT COUNT(*) AS c FROM pl.local_playlists').get().c;
   debugLog.info('playlists', `Local Playlists ready (${n} playlist${n === 1 ? '' : 's'}) at ${path.join(DATA_DIR, FILE)}`);
   return true;
@@ -245,43 +247,131 @@ function addFromLocalPlaylist(id, sourceId) {
   return { added, skipped: 0 };
 }
 
-// Removes the song shown at `index` (0-based, in playlist order).
-function removeAt(id, index) {
+// Copies songs straight out of the library index -- an artist, genre or album
+// of any size in one statement. `sel` = { where, params, order } on `tracks`.
+function addFromLibrary(id, sel) {
   requireDb();
   const n = parseId(id);
-  const row = db.prepare(`SELECT lpt.entry FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}
-    ORDER BY lpt.position, lpt.entry LIMIT 1 OFFSET ?`).get(n, Math.max(0, parseInt(index, 10) || 0));
+  if (!getTitle(n)) throw new Error('That playlist no longer exists');
+  let added = 0;
+  db.transaction(() => {
+    const base = db.prepare('SELECT MAX(position) AS m FROM pl.local_playlist_tracks WHERE playlist_id = ?').get(n).m || 0;
+    added = db.prepare(`INSERT INTO pl.local_playlist_tracks (playlist_id, position, path)
+      SELECT ?, ? + ROW_NUMBER() OVER (ORDER BY ${sel.order}), path FROM tracks WHERE ${sel.where}`)
+      .run(n, base, ...sel.params).changes;
+    db.prepare('UPDATE pl.local_playlists SET updated_ms = ? WHERE id = ?').run(Date.now(), n);
+  })();
+  return { added, skipped: 0 };
+}
+
+// Removes the song shown at `index` (0-based, in playlist order). `entry` is
+// the row's own number: with it the right song goes even if the list changed
+// since it was drawn, and a second tap on the same row does nothing.
+function removeAt(id, index, entry) {
+  requireDb();
+  const n = parseId(id);
+  const own = parseInt(entry, 10);
+  const row = Number.isInteger(own)
+    ? db.prepare('SELECT entry FROM pl.local_playlist_tracks WHERE entry = ? AND playlist_id = ?').get(own, n)
+    : db.prepare(`SELECT lpt.entry FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}
+      ORDER BY lpt.position, lpt.entry LIMIT 1 OFFSET ?`).get(n, Math.max(0, parseInt(index, 10) || 0));
   if (!row) return { removed: 0 };
   db.prepare('DELETE FROM pl.local_playlist_tracks WHERE entry = ?').run(row.entry);
   db.prepare('UPDATE pl.local_playlists SET updated_ms = ? WHERE id = ?').run(Date.now(), n);
   return { removed: 1 };
 }
 
+// Songs whose file got another name or place: [{ from, to }]. Returns how
+// many entries followed.
+function remapPaths(pairs) {
+  if (!db) return 0;
+  let changed = 0;
+  // By a list of all paths in use: there is no index on path here.
+  const inUse = new Set(db.prepare('SELECT DISTINCT path FROM pl.local_playlist_tracks WHERE path IS NOT NULL').pluck().all());
+  const update = db.prepare('UPDATE pl.local_playlist_tracks SET path = ? WHERE path = ?');
+  db.transaction(() => {
+    pairs.forEach((p) => { if (inUse.has(p.from)) changed += update.run(p.to, p.from).changes; });
+  })();
+  return changed;
+}
+
+// Entries whose file is not in the library but whose folder now has exactly
+// one file with the same name and another ending (a .ape replaced by a .flac).
+function repairPaths() {
+  if (!db) return;
+  const missing = db.prepare(`SELECT DISTINCT lpt.path FROM ${FROM} WHERE lpt.path IS NOT NULL AND t.path IS NULL`).pluck().all();
+  if (missing.length === 0) return;
+  // '.' to '/' is every name that goes on with a dot.
+  const twins = db.prepare("SELECT path FROM tracks WHERE path >= ? || '.' AND path < ? || '/'").pluck();
+  const pairs = [];
+  for (const from of missing) {
+    const base = from.replace(/\.[^./]+$/, '');
+    const found = twins.all(base, base).filter((p) => p.replace(/\.[^./]+$/, '') === base);
+    if (found.length === 1) pairs.push({ from, to: found[0] });
+  }
+  const changed = pairs.length > 0 ? remapPaths(pairs) : 0;
+  if (changed) debugLog.info('playlists', `${changed} Local Playlist entr${changed === 1 ? 'y' : 'ies'} now point to the replaced file`);
+}
+
+const ITEM_COLUMNS = `lpt.entry, lpt.path AS lpath, lpt.uri, lpt.title AS ltitle, lpt.artist AS lartist, lpt.album AS lalbum,
+           lpt.art_url, lpt.metadata,
+           t.path, t.title, t.artist, t.album, t.duration_s, t.mime, t.art, t.transcode`;
+function entryItem(r) {
+  if (r.lpath) return { ...trackItemFn(r), entry: r.entry };
+  return {
+    id: `L:LOCALENTRY${SEP}${r.entry}`,
+    entry: r.entry,
+    title: r.ltitle || r.uri,
+    browsable: false,
+    uri: r.uri,
+    artist: r.lartist || null,
+    album: r.lalbum || null,
+    albumArtUrl: r.art_url || null,
+    metadata: r.metadata || ''
+  };
+}
+
+// Up to `limit` songs drawn at random from the whole playlist.
+async function shuffled(id, limit) {
+  requireDb();
+  const entries = db.prepare('SELECT entry FROM pl.local_playlist_tracks WHERE playlist_id = ?').pluck().all(parseId(id));
+  for (let i = entries.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [entries[i], entries[j]] = [entries[j], entries[i]];
+  }
+  const read = db.prepare(`SELECT ${ITEM_COLUMNS} FROM ${FROM} WHERE lpt.entry IN (SELECT value FROM json_each(?)) AND ${VISIBLE}`);
+  const items = [];
+  for (let i = 0; i < entries.length && items.length < limit; i += 200) {
+    items.push(...read.all(JSON.stringify(entries.slice(i, i + 200))).map(entryItem));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return items.slice(0, limit);
+}
+
+// Counting a playlist of hundreds of thousands of songs for every page was
+// most of the work; kept until the playlist or the library changes.
+const counts = new Map(); // playlist -> { key, total }
+let libraryVersionFn = () => 0;
+function countSongs(n) {
+  const row = db.prepare('SELECT updated_ms FROM pl.local_playlists WHERE id = ?').get(n);
+  const key = `${row ? row.updated_ms : 0}:${libraryVersionFn()}`;
+  const cached = counts.get(n);
+  // A second edit within the same millisecond has the same stamp.
+  if (cached && cached.key === key && row && Date.now() - row.updated_ms > 1000) return cached.total;
+  const total = db.prepare(`SELECT COUNT(*) AS c FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}`).get(n).c;
+  counts.set(n, { key, total });
+  return total;
+}
+
 // One page of a playlist's songs, as browse items.
 function tracksPage(id, start, limit) {
   if (!db) return { items: [], total: 0 };
   const n = parseId(id);
-  const total = db.prepare(`SELECT COUNT(*) AS c FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}`).get(n).c;
   const rows = db.prepare(`
-    SELECT lpt.entry, lpt.path AS lpath, lpt.uri, lpt.title AS ltitle, lpt.artist AS lartist, lpt.album AS lalbum,
-           lpt.art_url, lpt.metadata,
-           t.path, t.title, t.artist, t.album, t.duration_s, t.mime, t.art, t.transcode
+    SELECT ${ITEM_COLUMNS}
     FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}
     ORDER BY lpt.position, lpt.entry LIMIT ? OFFSET ?`).all(n, limit, start);
-  const items = rows.map((r) => {
-    if (r.lpath) return trackItemFn(r);
-    return {
-      id: `L:LOCALENTRY${SEP}${r.entry}`,
-      title: r.ltitle || r.uri,
-      browsable: false,
-      uri: r.uri,
-      artist: r.lartist || null,
-      album: r.lalbum || null,
-      albumArtUrl: r.art_url || null,
-      metadata: r.metadata || ''
-    };
-  });
-  return { items, total };
+  return { items: rows.map(entryItem), total: countSongs(n) };
 }
 
 module.exports = {
@@ -295,7 +385,11 @@ module.exports = {
   addItems,
   addFromPlexPlaylist,
   addFromLocalPlaylist,
+  addFromLibrary,
   removeAt,
+  remapPaths,
+  repairPaths,
+  shuffled,
   tracksPage,
   parseId,
   containerId,
