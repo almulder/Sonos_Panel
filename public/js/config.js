@@ -32,7 +32,8 @@ const AppConfig = (() => {
         passcodeEnabled: !!data.passcodeEnabled,
         raw: JSON.stringify(data),
         color: typeof data.color === 'string' ? data.color : DEFAULTS.color,
-        screensaverTimeoutMs: Number(data.screensaverTimeoutMs) || DEFAULTS.screensaverTimeoutMs,
+        // 0 = never
+        screensaverTimeoutMs: data.screensaverTimeoutMs >= 0 ? Number(data.screensaverTimeoutMs) : DEFAULTS.screensaverTimeoutMs,
         tabs: Array.isArray(data.tabs) ? data.tabs : DEFAULTS.tabs
       };
     } catch (err) {

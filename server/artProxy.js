@@ -450,7 +450,7 @@ async function localArtFor(key) {
   }
   let row;
   try {
-    row = db.prepare('SELECT art FROM tracks WHERE path = ?').get(rel);
+    row = db.prepare('SELECT art FROM tracks WHERE path = ?').get(localScanner.currentPath(rel));
   } catch (err) {
     return null;
   }
@@ -526,7 +526,8 @@ function load(key, prefer, high) {
   const ctl = { high };
   const p = (async () => {
     const local = await localArtFor(key);
-    if (local) { stats.local++; memPut(key, local); return Object.assign({ source: 'local' }, local); }
+    // Not kept: it's on this disk anyway, and a new cover shows at once.
+    if (local) { stats.local++; return Object.assign({ source: 'local' }, local); }
     const fromDisk = await diskGet(key);
     if (fromDisk) { stats.disk++; memPut(key, fromDisk); return Object.assign({ source: 'disk' }, fromDisk); }
 
@@ -609,7 +610,7 @@ async function handleRequest(req, res) {
       res.setHeader('Cache-Control', 'public, max-age=300');
       return res.status(404).end();
     }
-    res.setHeader('Cache-Control', BROWSER_CACHE_HEADER);
+    res.setHeader('Cache-Control', entry.source === 'local' ? 'public, max-age=3600' : BROWSER_CACHE_HEADER);
     res.setHeader('X-Art-Cache', entry.source);
     const small = await thumbs.get(`${parsed.key}\n${hashKey(entry.buf)}`, thumbs.widthOf(req.query), () => entry.buf);
     if (small) {

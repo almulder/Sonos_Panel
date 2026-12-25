@@ -2,7 +2,7 @@
 
 [Back to the README](README.md) · [What's new](CHANGELOG.md)
 
-Everything Sonos Panel can do as of version 0.24.12 (December 25, 2026).
+Everything Sonos Panel can do as of version 0.24.13 (December 25, 2026).
 
 Sonos Panel is a touchscreen web app for running a whole-house Sonos system from wall tablets and phones. It runs as one container on your own server (or straight on a Windows PC), talks to the speakers directly on your network with no cloud, and streams your own music files to them. This is the full list of what is in it today.
 
@@ -14,7 +14,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **Groups like the official app** - Group Rooms dialog, Party Mode and saved group presets.
 - **Full playback and queue control** - Shuffle, repeat, crossfade, sleep timer, EQ, and a queue you can reorder, trim and save.
 - **Favorites on the right account** - Favorites grouped by service, with separate lists for each login of a service.
-- **Your own music, no Sonos limit** - The Network Music Library streams your files to the speakers, past Sonos's 65,000-song index limit.
+- **Your own music, no Sonos limit** - The Local Library streams your files to the speakers, past Sonos's 65,000-song index limit.
 - **Files Sonos can't play still play** - Hi-res, DSD, Opus, APE and WavPack are converted on the fly.
 - **Playlists with no limit** - Local Playlists stored on the panel, plus your Plex playlists and the Sonos playlists on the speakers.
 - **S1 or S2** - Works with either Sonos generation, one per container.
@@ -52,7 +52,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 
 ## Playing and volume
 
-- **Play controls** - Play/pause, next, previous and seek; the button flips at once on tap.
+- **Play controls** - Play/pause, next and previous; the button flips at once on tap. Tap or drag the progress bar to jump in a song.
 - **Shuffle, repeat and crossfade** - Repeat off, all or one.
 - **Volume** - Per room, or a group master that keeps each room's share. Drag anywhere on a bar, or tap to go 5 up or down; scrolling past a room doesn't change it.
 - **No sudden loud volume** - Switching to a grouped room shows that group's level at once.
@@ -89,17 +89,18 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **Stored on the panel** - `playlists.db` in the data folder, kept apart from the library index, with no song limit.
 - **Make and edit** - New playlist, rename, delete, add songs from anywhere with **+**, take songs out with **x**.
 - **Save the queue** - Save queue as playlist makes a Local Playlist.
+- **Needs a Music Path** - Local Playlists and Save queue are part of the Local Library, also for streaming songs.
 - **Copy a Plex playlist** - Even a 300,000-song one, in one go.
 - **Play and Shuffle** - Shuffle starts on a random song and turns shuffle on.
-- **Follows moved files** - Songs stay in a playlist when their file moves or is renamed, also when the album name changes at the same time.
+- **Follows moved files** - Songs stay in a playlist when their file moves or is renamed, also when the album name changes at the same time. So do Plex playlists, and songs in speaker queues and Sonos playlists.
 - **Large playlists** - Open quickly and don't freeze the panel.
 
-## Network Music Library
+## Local Library
 
 - **Your own files** - Point the Music Path at a folder (local or a network share) and the panel indexes it and streams to the speakers itself.
 - **No Sonos index limit** - Built and tested on a 360,000-song library.
 - **Browse** - Artists, Albums, Songs, Genres, Composers, Folders and Recently Added, with an artist's "All Songs".
-- **Search** - One search across everything.
+- **Search** - One search across artists, albums and songs. Type artist and song together; accents, capitals and kinds of apostrophe don't matter.
 - **Letter buckets** - Ignore "The" and accents.
 - **Folders** - Albums in "CD 1" and "CD 2" folders can be queued as one album.
 - **Shuffle on artists and genres** - Plays a random mix of all their songs.
@@ -133,10 +134,10 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 ## Panel extras
 
 - **Passcode lock** - An optional 4-digit code (`PASSCODE`) for structural changes: playlists, account names and groups. Playback, volume and the queue stay open for guests. Re-locks after 60 seconds; waits a minute after 5 wrong codes.
-- **Screensaver** - After `SCREENSAVER_TIMEOUT_SECONDS` (10 minutes): a drifting now-playing display with album art, or color-cycling rings when idle. The touch that wakes it doesn't press what's under it.
+- **Screensaver** - After `SCREENSAVER_TIMEOUT_SECONDS` (10 minutes, 0 for never; an hour with an extra tab open): a drifting now-playing display with album art, or color-cycling rings when idle. The touch that wakes it doesn't press what's under it.
 - **Extra tabs** - Up to 3 tabs beside Sonos, each embedding another page on your network (Home Assistant, Hubitat, cameras), with their own title, icon and color.
 - **Pull down to refresh** - Drag down from the top edge to reload, with no browser bars needed.
-- **Theme color** - `THEME_COLOR` sets the highlight color.
+- **Theme color** - `THEME_COLOR` sets the highlight color; on Unraid it's the Theme Color field.
 - **Visible scrollbars** - Thin scrollbars in the panel's colors on every list.
 - **Reconnects by itself** - After the server or Wi-Fi was away.
 

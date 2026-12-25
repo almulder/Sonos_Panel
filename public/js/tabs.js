@@ -160,6 +160,7 @@ const Tabs = (() => {
 
   return {
     init,
+    isExtraOpen: () => activeId !== 'sonos',
     getActiveColor: () => colorMap[activeId] || colorMap.sonos
   };
 })();

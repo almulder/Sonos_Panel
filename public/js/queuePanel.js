@@ -239,9 +239,9 @@ const QueuePanel = (() => {
 
     const controls = document.createElement('div');
     controls.className = 'queuepanel__rowbtns';
-    const mk = (label, aria, fn) => {
+    const mk = (label, aria, fn, kind) => {
       const btn = document.createElement('button');
-      btn.className = 'queuepanel__rowbtn';
+      btn.className = `queuepanel__rowbtn queuepanel__rowbtn--${kind}`;
       btn.innerHTML = label;
       btn.setAttribute('aria-label', aria);
       btn.addEventListener('click', (e) => {
@@ -250,10 +250,9 @@ const QueuePanel = (() => {
       });
       return btn;
     };
-    if (trackNo > 1) controls.appendChild(mk('&#8593;', 'Move up', () => moveItem(item, rowOf(item) - 1)));
-    if (trackNo < state.total) controls.appendChild(mk('&#8595;', 'Move down', () => moveItem(item, rowOf(item) + 2)));
-    const remove = mk('&#10005;', 'Remove from queue', () => removeItem(item));
-    remove.classList.add('queuepanel__rowbtn--remove');
+    if (trackNo > 1) controls.appendChild(mk('&#8593;', 'Move up', () => moveItem(item, rowOf(item) - 1), 'move'));
+    if (trackNo < state.total) controls.appendChild(mk('&#8595;', 'Move down', () => moveItem(item, rowOf(item) + 2), 'move'));
+    const remove = mk('&#10005;', 'Remove from queue', () => removeItem(item), 'remove');
     controls.appendChild(remove);
     li.appendChild(controls);
     return li;

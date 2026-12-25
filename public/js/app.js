@@ -190,7 +190,8 @@
     // for the always-on wall panel.
     if (!(window.PhoneLayout && PhoneLayout.isPhone)) {
       Screensaver.init(config.screensaverTimeoutMs, () => {
-        if (!updatePending) return false;
+        // An extra tab may hold something half typed; the bar stays for it.
+        if (!updatePending || Tabs.isExtraOpen()) return false;
         updatePending = false; // one try; the bar stays for the next person
         reloadFresh();
         return false;

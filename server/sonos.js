@@ -2755,8 +2755,35 @@ async function previous(roomName) {
   roomName = coordinatorNameFor(roomName);
   const device = findDevice(roomName);
   if (!device) return;
-  await guarded(`previous(${roomName})`, () => device.previous());
+  await guarded(`previous(${roomName})`, async () => {
+    try {
+      await device.previous();
+    } catch (err) {
+      // Refused on the first song of the queue: play that from the start.
+      if (!/^x-rincon-queue:/.test(await transportUriOf(device).catch(() => ''))) throw err;
+      await device.seek(0).catch(() => { throw err; });
+    }
+  });
   skipPastIncompatibleInBackground(roomName, device, 'previous');
+}
+
+async function transportUriOf(device) {
+  const info = await withTimeout(device.avTransportService().GetMediaInfo({ InstanceID: 0 }), DEVICE_CALL_TIMEOUT_MS, 'GetMediaInfo');
+  return String((info && info.CurrentURI) || '');
+}
+
+// To another point in the song that is playing.
+async function seek(roomName, seconds) {
+  const to = Math.max(0, Math.floor(Number(seconds)));
+  if (!Number.isFinite(to)) throw new Error('seek needs a number of seconds');
+  if (usingMock) {
+    const now = mockState.nowPlaying[roomName];
+    if (now) now.position = Math.min(to, now.duration || 0);
+    return;
+  }
+  const device = controlDevice(roomName);
+  if (!device) throw new Error(`${roomName} is not available`);
+  await guarded(`seek(${roomName})`, () => withTimeout(device.seek(to), DEVICE_CALL_TIMEOUT_MS, 'seek'));
 }
 
 async function setVolume(roomName, vol) {
@@ -2914,45 +2941,11 @@ async function setLoudness(roomName, enabled) {
   await guarded(`setLoudness(${roomName})`, () => device.renderingControlService().SetLoudness(enabled));
 }
 
-// Before creating a new grouping, fully dissolve any EXISTING group
-// that shares at least one room with the target set -- rather than
-// relying on Sonos's own per-device "leave old group, join new one"
-// behavior when a room moves between groups, which didn't reliably
-// leave a clean result in practice. This is a deliberate
-// simplification: touching any member of a conflicting group tears
-// the WHOLE thing down first, then the new group gets created fresh,
-// so there's never a leftover partial/orphaned group hanging around.
-async function resolveGroupConflicts(targetRoomNames) {
-  if (usingMock) return [];
-  const targets = new Set(targetRoomNames);
-
-  // Every coordinator whose CURRENT group includes at least one target
-  // room -- whether that target room is a plain member, or is itself
-  // the coordinator of a group that has other members not in the
-  // target set.
-  const coordinatorsToDissolve = new Set();
-  Object.keys(lastCoordinatorMap).forEach((name) => {
-    const coord = lastCoordinatorMap[name];
-    if (coord === name) return; // not actually grouped with anyone
-    if (targets.has(name) || targets.has(coord)) coordinatorsToDissolve.add(coord);
-  });
-  if (coordinatorsToDissolve.size === 0) return [];
-
-  const membersToUngroup = Object.keys(lastCoordinatorMap).filter(
-    (name) => coordinatorsToDissolve.has(lastCoordinatorMap[name]) && name !== lastCoordinatorMap[name]
-  );
-  await Promise.allSettled(membersToUngroup.map((name) => ungroupRoom(name)));
-  // Rooms that are about to join the NEW target group don't need to be
-  // reported as "dissolved to standalone" -- they're getting a real
-  // coordinator patch moments later anyway from the join itself.
-  return membersToUngroup.filter((name) => !targets.has(name));
-}
-
 // Not the library's joinGroup(): that RETURNS an error object instead of
 // throwing when it can't find the room, which counted as "joined".
 async function groupTarget(coordinatorName) {
   const uuid = findDevice(coordinatorName) && await getDeviceUUID(coordinatorName);
-  if (!uuid) throw new Error(`${coordinatorName} is not answering, so nothing can be grouped with it`);
+  if (!uuid) throw Object.assign(new Error(`${coordinatorName} is not answering, so nothing can be grouped with it`), { leadMissing: true });
   return `x-rincon:${uuid}`;
 }
 async function joinRoom(memberName, target) {
@@ -2961,49 +2954,33 @@ async function joinRoom(memberName, target) {
   await withTimeout(member.setAVTransportURI({ uri: target, onlySetUri: true }), DEVICE_CALL_TIMEOUT_MS, `join(${memberName})`);
 }
 
+// A saved group: the first room leads, the others join it. Only the rooms it
+// names are moved, plus whoever was in the lead's group and isn't in this
+// one. A room that is off is skipped, also when it should have led; the saved
+// group itself stays as it is, so the room is back in it next time.
 async function groupRooms(roomNames) {
-  if (!roomNames || roomNames.length < 2) return { succeeded: [], failed: [], dissolved: [] };
+  const names = [...new Set(roomNames || [])];
+  if (names.length < 2) return { coordinator: names[0] || null, succeeded: [], failed: [] };
   if (usingMock) {
-    const [coordinatorName, ...members] = roomNames;
-    members.forEach((name) => {
-      const room = mockState.rooms.find((r) => r.name === name);
-      if (room) room.coordinator = coordinatorName;
-    });
-    return { succeeded: members, failed: [], dissolved: [] };
+    await setGroupMembers(names[0], names.slice(1));
+    return { coordinator: names[0], succeeded: names.slice(1), failed: [] };
   }
-  // Before anything is taken apart: without its lead room there is no group.
-  const target = await groupTarget(roomNames[0]);
-  const dissolved = await resolveGroupConflicts(roomNames);
-  // Deliberately grouping these rooms overrides any recent ungroup
-  // intent for them -- otherwise re-grouping a room you just ungrouped
-  // would appear to do nothing until the window expired.
-  roomNames.forEach(clearUngroupIntent);
-  const [coordinatorName, ...members] = roomNames;
-  // Promise.allSettled, not Promise.all: a saved group with one
-  // unreachable room (unplugged, rebooting, Wi-Fi hiccup) shouldn't
-  // block the OTHER rooms from grouping. Promise.all fails fast on the
-  // first rejection and would abort the whole batch even though most
-  // of the rooms might have joined fine. This reports back exactly
-  // which rooms actually joined vs which didn't, so the caller can
-  // reflect reality accurately rather than an all-or-nothing result.
-  //
-  // Deliberately does NOT modify any stored saved-group definition on
-  // failure -- a room that's temporarily unreachable should still be
-  // part of the group next time, once it's back. Skipping it here is
-  // purely for this one attempt, not a permanent removal.
-  const results = await Promise.allSettled(
-    members.map((memberName) => guarded(`groupRooms(${memberName} -> ${coordinatorName})`, () => joinRoom(memberName, target)))
-  );
-  const succeeded = [];
-  const failed = [];
-  results.forEach((result, i) => {
-    if (result.status === 'fulfilled') succeeded.push(members[i]);
-    else {
-      failed.push(members[i]);
-      debugLog.warn('sonos', `groupRooms: ${members[i]} did not join -- ${result.reason && result.reason.message}`);
+  // Rooms that answer first, in the order given: the first that can, leads.
+  const off = (n) => !findDevice(n) || lastReachable.get(findDevice(n)) === false;
+  const leads = [...names.filter((n) => !off(n)), ...names.filter(off)];
+  const missing = names.filter((n) => !findDevice(n));
+  for (let i = 0; ; i++) {
+    const lead = leads[i];
+    const wanted = names.filter((n) => n !== lead);
+    try {
+      const { failed } = await setGroupMembers(lead, wanted.filter((n) => !missing.includes(n)));
+      const notIn = wanted.filter((n) => missing.includes(n) || failed.includes(n));
+      return { coordinator: lead, succeeded: wanted.filter((n) => !notIn.includes(n)), failed: notIn };
+    } catch (err) {
+      // Nothing has been changed when the lead turns out not to answer.
+      if (!err.leadMissing || i === leads.length - 1) throw err;
     }
-  });
-  return { succeeded, failed, dissolved };
+  }
 }
 
 // Immediately reflects an intended topology change in the cache, ahead
@@ -3043,10 +3020,8 @@ function getLastKnownRooms() {
 }
 
 // Sets the EXACT membership of the group anchored on `anchorName` --
-// the Group Rooms dialog's Done action. Unlike groupRooms (whose
-// resolveGroupConflicts dissolves every overlapping group wholesale,
-// correct for the old checkbox flow), this moves ONLY the named rooms:
-// current members absent from `memberNames` are ungrouped one by one,
+// the Group Rooms dialog's Done action, and saved groups. This moves
+// ONLY the named rooms: current members absent from `memberNames` are ungrouped one by one,
 // and named rooms join the anchor -- physically pulling a room out of
 // some other group leaves that group's remaining members intact, which
 // is the official-app behavior the dialog mimics. The clicked room is
@@ -3067,6 +3042,12 @@ async function setGroupMembers(anchorName, memberNames) {
     await ungroupRoom(anchorName);
     patchCoordinatorOptimistically([anchorName], anchorName);
   }
+  // A room that leads other rooms leaves them first, so they play on.
+  const leads = [...desired].filter((n) => Object.keys(lastCoordinatorMap)
+    .some((m) => m !== n && lastCoordinatorMap[m] === n && m !== anchorName && !desired.has(m)));
+  await Promise.all(leads.map(async (n) => {
+    if ((await ungroupRoom(n)).reachable) patchCoordinatorOptimistically([n], n);
+  }));
   // Asked for by name, so an ungroup from a moment ago no longer counts.
   [anchorName, ...desired].forEach(clearUngroupIntent);
   const current = new Set();
@@ -3097,6 +3078,21 @@ async function setGroupMembers(anchorName, memberNames) {
   return { added, removed, failed };
 }
 
+// The room that led a group has left it: which of the others leads now?
+// Until that is known every command for them would go to the room that left.
+async function learnNewLead(roomName, members) {
+  for (let i = 0; i < 4; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 300));
+    const device = members.map(findDevice).find((d) => d && lastReachable.get(d) !== false);
+    if (!device) return;
+    const groups = await withTimeout(device.getAllGroups(), DEVICE_CALL_TIMEOUT_MS, 'getAllGroups').catch(() => null);
+    const map = groups && absorbTopology(groups);
+    if (!map || !members.some((n) => map[n] && map[n] !== roomName)) continue;
+    members.forEach((n) => { if (map[n] && map[n] !== roomName) patchCoordinatorOptimistically([n], map[n]); });
+    return;
+  }
+}
+
 async function ungroupRoom(roomName) {
   noteUngroupIntent(roomName);
   if (usingMock) {
@@ -3115,6 +3111,7 @@ async function ungroupRoom(roomName) {
     }
     await withTimeout(device.leaveGroup(), DEVICE_CALL_TIMEOUT_MS, `leaveGroup(${roomName})`);
     left = true;
+    if (over) await learnNewLead(roomName, over.members);
     return { reachable: true };
   } catch (err) {
     // Deliberately NOT re-throwing -- a device that's unreachable
@@ -3455,7 +3452,7 @@ async function getSourcesInUse(force) {
       const ev = eventTransportState(findDevice(coord));
       const ctx = ev ? playlistContextFor(coord, { uri: ev.fields.CurrentTrackURI }) : roomPlaylistContext.get(coord);
       if (!ctx) logUnidentifiedSource(coord);
-      else if (!ctx.local) items.push({ playlistId: ctx.id, group: 'Playlists', rooms });
+      else if (/^(SQ:|L:(LOCAL|PLEX)PLAYLIST\u001f)/.test(ctx.id)) items.push({ playlistId: ctx.id, group: 'Playlists', rooms });
       continue;
     }
     items.push({ uri: fav.uri, sid: fav.sid || null, sn: fav.sn, group: groupLabelFor(fav), rooms });
@@ -5036,6 +5033,7 @@ module.exports = {
   setTreble,
   setLoudness,
   groupRooms,
+  seek,
   ungroupRoom,
   getSourceGroups,
   getFavoritesByGroup,

@@ -21,6 +21,9 @@ const Screensaver = (() => {
   // nothing.
   let INACTIVITY_MS = 600 * 1000;
   const CONTENT_REFRESH_MS = 1000;
+  // Touches inside an extra tab's page don't reach this one, so with such a
+  // tab open the last touch seen here says less: it waits at least this long.
+  const EXTRA_TAB_MS = 60 * 60 * 1000;
 
   const overlay = document.getElementById('screensaverOverlay');
   const bounceEl = document.getElementById('screensaverBounce');
@@ -128,9 +131,16 @@ const Screensaver = (() => {
   }
 
   let onActivate = null;
+  let lastTouch = Date.now();
 
   function activate() {
     if (active) return;
+    const wait = typeof Tabs !== 'undefined' && Tabs.isExtraOpen() ? lastTouch + EXTRA_TAB_MS - Date.now() : 0;
+    if (wait > 0) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(activate, wait);
+      return;
+    }
     // Nobody is in the middle of anything: a good moment for an update.
     if (onActivate && onActivate()) return;
     active = true;
@@ -169,6 +179,7 @@ const Screensaver = (() => {
   }
 
   function resetTimer() {
+    lastTouch = Date.now();
     if (inactivityTimer) clearTimeout(inactivityTimer);
     inactivityTimer = setTimeout(activate, INACTIVITY_MS);
   }
@@ -204,7 +215,9 @@ const Screensaver = (() => {
 
   return {
     // `whenActivating` may return true to say it has something better to do.
+    // A timeout of 0 means no screensaver.
     init(timeoutMs, whenActivating) {
+      if (timeoutMs === 0) return;
       enabled = true;
       onActivate = whenActivating || null;
       if (typeof timeoutMs === 'number' && timeoutMs > 0) {

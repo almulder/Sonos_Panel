@@ -13,7 +13,7 @@ services:
     # as-is, it matches DATA_DIR set in the Dockerfile.
     volumes:
       - /mnt/user/appdata/sonos-panel:/app/data
-      # OPTIONAL -- Local Music Library: mount a folder of music files
+      # OPTIONAL -- Local Library: mount a folder of music files
       # (read-only) to stream them straight to the speakers with no
       # Sonos 65,000-song index limit. Must be a path visible on THIS
       # host -- if the music lives on another machine, mount that share
@@ -49,23 +49,23 @@ services:
       - THEME_COLOR=#e8a33d
       # Seconds of no touch/click before the screensaver activates.
       - SCREENSAVER_TIMEOUT_SECONDS=600
-      # Local Music Library only: the URL the SPEAKERS fetch audio
+      # Local Library only: the URL the SPEAKERS fetch audio
       # from. Leave unset to auto-detect the LAN IP (correct for host
       # networking / ipvlan). Set explicitly only if local files fail
       # to play.
       # - PUBLIC_BASE_URL=http://10.1.10.25:3000
-      # Local Music Library scheduled rescans -- daily@HH:MM or
+      # Local Library scheduled rescans -- daily@HH:MM or
       # weekly@DAY@HH:MM (days mon-sun), in the TZ below. The folder is
       # also scanned at container start, unless the last scan was less
       # than 6 hours ago. Blank/unset = startup scans only.
       # - RESCAN_SCHEDULE=daily@03:30
       # - TZ=America/Denver
-      # Local Music Library only: files Sonos can't play (hi-res FLAC,
+      # Local Library only: files Sonos can't play (hi-res FLAC,
       # DSD, Opus...) are converted to FLAC when played, cached in the
       # appdata folder. TRANSCODE=off skips them instead.
       # - TRANSCODE_CACHE_GB=5
       # - TRANSCODE=off
-      # Local Music Library only: show your Plex music playlists under
+      # Local Library only: show your Plex music playlists under
       # Local Library -> Plex Playlists, played from the same files.
       # Plex must read the same music as the /music mount. The token is
       # your X-Plex-Token (see README -> Plex playlists). They are also a

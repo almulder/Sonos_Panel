@@ -4,11 +4,15 @@
 // progress bar (elapsed time / track / remaining time), ticking locally
 // between server polls so it doesn't visibly jump every 2 seconds.
 
-function createProgressBar({ elapsedEl, remainingEl, fillEl }) {
+// With a trackEl and onSeek the bar can also be tapped or dragged: it follows
+// the finger, and onSeek gets the second it was let go at.
+function createProgressBar({ elapsedEl, remainingEl, fillEl, trackEl, onSeek }) {
   let position = 0;
   let duration = 0;
   let playing = false;
   let tickTimer = null;
+  let dragged = null; // where the finger is, in seconds
+  let heldUntil = 0; // just jumped: the speaker may still report the old place
 
   function formatTime(seconds) {
     const s = Math.max(0, Math.round(seconds));
@@ -18,10 +22,12 @@ function createProgressBar({ elapsedEl, remainingEl, fillEl }) {
   }
 
   function render() {
-    elapsedEl.textContent = formatTime(position);
-    remainingEl.textContent = duration > 0 ? `-${formatTime(duration - position)}` : '-0:00';
-    const pct = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
+    const at = dragged === null ? position : dragged;
+    elapsedEl.textContent = formatTime(at);
+    remainingEl.textContent = duration > 0 ? `-${formatTime(duration - at)}` : '-0:00';
+    const pct = duration > 0 ? Math.min(100, (at / duration) * 100) : 0;
     fillEl.style.width = `${pct}%`;
+    if (trackEl) trackEl.classList.toggle('is-seekable', duration > 0);
   }
 
   function startTicking() {
@@ -39,11 +45,45 @@ function createProgressBar({ elapsedEl, remainingEl, fillEl }) {
     tickTimer = null;
   }
 
+  if (trackEl && onSeek) {
+    const secondAt = (e) => {
+      const box = trackEl.getBoundingClientRect();
+      const part = box.width > 0 ? (e.clientX - box.left) / box.width : 0;
+      // Not the very end: that would be the next song.
+      return Math.min(Math.max(0, part) * duration, Math.max(0, duration - 1));
+    };
+    const letGo = () => { dragged = null; render(); };
+    trackEl.addEventListener('pointerdown', (e) => {
+      if (!(duration > 0) || (e.button !== undefined && e.button > 0)) return;
+      try { trackEl.setPointerCapture(e.pointerId); } catch (err) { /* mouse left already */ }
+      dragged = secondAt(e);
+      render();
+    });
+    trackEl.addEventListener('pointermove', (e) => {
+      if (dragged === null) return;
+      dragged = secondAt(e);
+      render();
+    });
+    trackEl.addEventListener('pointerup', (e) => {
+      if (dragged === null) return;
+      const from = position;
+      position = Math.floor(secondAt(e));
+      heldUntil = Date.now() + 1500;
+      letGo();
+      onSeek(position, () => { heldUntil = 0; position = from; render(); });
+    });
+    trackEl.addEventListener('pointercancel', letGo);
+    // In full screen a tap elsewhere closes it; one on the bar doesn't.
+    trackEl.addEventListener('click', (e) => e.stopPropagation());
+  }
+
   return {
     // Called whenever fresh data arrives from the server -- resyncs the
     // displayed position so local ticking doesn't drift.
     update(newPosition, newDuration, newPlaying) {
-      position = newPosition || 0;
+      const sameSong = duration > 0 && duration === (newDuration || 0);
+      if (!sameSong) dragged = null;
+      if (!sameSong || Date.now() >= heldUntil) position = newPosition || 0;
       duration = newDuration || 0;
       playing = !!newPlaying;
       render();

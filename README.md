@@ -9,8 +9,8 @@ always-on Windows PC -- see
 home screens (PWA): point any number of cheap tablets at it and use
 them as wall-mounted control panels around the house.
 
-Built and battle-tested against a real 9-room household with a
-160,000-track music library.
+Built and battle-tested against a real 16-room household with a
+360,000-track music library.
 
 ## S1 and S2 support
 
@@ -29,7 +29,7 @@ not a panel limitation.
   -- separate fixed IPs, separate appdata paths, one set to `s2` and
   one to `s1`. Two panels, two households, no crosstalk.
 - Differences in what each generation can play are handled by the
-  Local Music Library scanner automatically -- see the format table
+  Local Library scanner automatically -- see the format table
   below.
 - On S1, the "Up Next" line under the progress bar is disabled: it
   relies on S2-verified queue behavior under shuffle that S1 firmware
@@ -67,7 +67,7 @@ The short version:
   135 Sonos-supported services with display names and icons, fully
   user-editable -- no code changes needed to add or rename a service
   (see "Adding a music service" below)
-- **Network Music Library**: browse and stream your own music files
+- **Local Library**: browse and stream your own music files
   straight from the server to the speakers -- no Sonos 65,000-song
   index limit. Artists / Albums / Songs / Genres / Composers /
   Folders / Recently Added, unified search across everything,
@@ -93,8 +93,8 @@ The short version:
 Every release is in the [changelog](CHANGELOG.md), newest first, in plain words. From now on, whenever a new version
 ships, both the [changelog](CHANGELOG.md) and the [feature list](FEATURES.md) are updated with it.
 
-Latest: **0.24.12** (Dec 25, 2026): songs stay in Local Playlists when their file moves and the album name changes at
-the same time, as a tag clean-up does.
+Latest: **0.24.13** (Dec 25, 2026): jump in a song on the progress bar, a search that finds songs however you type
+them, saved groups that leave other rooms alone, and fixes from a full recheck.
 
 ## Quick start (Docker)
 
@@ -201,7 +201,7 @@ rem Use s1 instead of s2 if you have a legacy Sonos system:
 set SONOS_SYSTEM=s2
 
 rem ===== Your music folder (optional) =====
-rem Point this at your music to enable the Network Music Library.
+rem Point this at your music to enable the Local Library.
 rem Delete this line entirely if you don't have a music folder.
 set MUSIC_DIR=D:\Music
 
@@ -345,16 +345,16 @@ LAN address.
 ## Settings
 
 All settings are optional except the music path (and only if you want
-the Network Music Library). On Unraid these are template fields; on
+the Local Library). On Unraid these are template fields; on
 Windows they are `set NAME=value` lines in `start-panel.bat`. The
 name in the first column is the environment variable in both cases.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `SONOS_SYSTEM` | `s2` | Which Sonos generation this instance controls: `s2` or `s1`. One per instance -- run two to cover both |
-| `MUSIC_DIR` | (blank) | Folder of music files enabling the Network Music Library. On Unraid this is the **Music Path** field, mapped read-only |
+| `MUSIC_DIR` | (blank) | Folder of music files enabling the Local Library. On Unraid this is the **Music Path** field, mapped read-only |
 | `PASSCODE` | (blank) | 4-digit code enabling the passcode lock. Blank = everything unlocked |
-| `SCREENSAVER_TIMEOUT_SECONDS` | `600` | Idle seconds before the screensaver starts |
+| `SCREENSAVER_TIMEOUT_SECONDS` | `600` | Idle seconds before the screensaver starts; `0` = never |
 | `RESCAN_SCHEDULE` | (blank) | `daily@HH:MM` or `weekly@DAY@HH:MM` library rescans (a quick scan also runs at startup, unless the last one was less than 6 hours ago) |
 | `TZ` | `America/Denver` | Timezone for the rescan schedule |
 | `PORT` | `3000` | Port the panel listens on (the Unraid template uses `80`) |
@@ -490,13 +490,15 @@ Tab 2 Icon / Tab 2 Color** template fields. Tab 3 and Tab 4 live under
   and restarting it. Hubitat dashboards embed without changes.
 
 
-## Network Music Library
+## Local Library
 
 Point the Music Path at your files and the panel indexes them into a
 local SQLite database and streams them straight to the speakers over
 HTTP -- sidestepping the Sonos music-library index limit entirely.
 Playlists, queueing, artwork, search, and shuffle/repeat all work
 against local files exactly as they do for streaming sources.
+Local Playlists and Save queue need a Music Path too, also for
+streaming songs.
 
 ### Where your music can live
 
@@ -602,8 +604,8 @@ usually ready; a track played straight away starts after that short
 pause. Once converted, a track seeks and plays gaplessly like any
 other. The container log notes each conversion (`[transcode]`).
 
-Turning transcoding on or off is picked up by the next scan (every
-container start runs one): previously skipped files are re-checked,
+Turning transcoding on or off makes the next container start scan
+again: previously skipped files are re-checked,
 or converted ones are dropped again.
 
 On Windows (no Docker), install ffmpeg and make sure `ffmpeg` runs

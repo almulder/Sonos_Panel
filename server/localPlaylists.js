@@ -187,6 +187,7 @@ function addItems(id, items) {
   const n = parseId(id);
   if (!getTitle(n)) throw new Error('That playlist no longer exists');
   const byPath = getTrackByPath();
+  const movedTo = db.prepare('SELECT to_path FROM moved WHERE from_path = ?').pluck();
   const insert = db.prepare(`INSERT INTO pl.local_playlist_tracks
     (playlist_id, position, path, uri, title, artist, album, art_url, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   let added = 0;
@@ -198,7 +199,12 @@ function addItems(id, items) {
       let rel = pathFromUri(it.uri);
       // Queued while it still had to be converted, replaced by a .flac since:
       // that is what plays at the old address (see flacTwinOf in index.js).
-      if (rel && !byPath.get(rel) && /\/transcode\//.test(it.uri)) rel = rel.replace(/\.[^./]+$/, '.flac');
+      // Or its file has moved since.
+      if (rel && !byPath.get(rel)) {
+        const flac = (r) => (r && /\/transcode\//.test(it.uri) ? r.replace(/\.[^./]+$/, '.flac') : null);
+        const moved = movedTo.get(rel);
+        rel = [flac(rel), moved, flac(moved), movedTo.get(flac(rel))].find((r) => r && byPath.get(r)) || rel;
+      }
       if (rel && byPath.get(rel)) {
         insert.run(n, pos++, rel, null, null, null, null, null, null);
       } else if (rel) {

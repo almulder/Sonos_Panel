@@ -31,8 +31,10 @@ const THEME_COLOR = process.env.THEME_COLOR || '#e8a33d';
 
 // How long with no touch/click before the screensaver kicks in. Default
 // matches what felt right for a wall-mounted panel that's glanced at
-// occasionally, not actively used continuously.
-const SCREENSAVER_TIMEOUT_SECONDS = Number(process.env.SCREENSAVER_TIMEOUT_SECONDS) || 600;
+// occasionally, not actively used continuously. 0 = never. A browser timer
+// can't be longer than 24 days.
+const SCREENSAVER_RAW = String(process.env.SCREENSAVER_TIMEOUT_SECONDS || '').trim();
+const SCREENSAVER_TIMEOUT_SECONDS = SCREENSAVER_RAW && Number(SCREENSAVER_RAW) >= 0 ? Math.min(Number(SCREENSAVER_RAW), 2000000) : 600;
 
 // Up to three extra tabs alongside the built-in Sonos tab, each pointing
 // at another local dashboard/app (Hubitat, Home Assistant, etc.) shown in
@@ -356,6 +358,16 @@ app.post('/api/sonos/room/:room/previous', asyncHandler(async (req, res) => {
   res.json({ ok: true });
 }));
 
+app.post('/api/sonos/room/:room/seek', asyncHandler(async (req, res) => {
+  const seconds = req.body && req.body.seconds;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return res.status(400).json({ error: 'Missing required field: seconds' });
+  }
+  await sonos.seek(req.params.room, seconds);
+  triggerSonosFastPoll([req.params.room]);
+  return res.json({ ok: true });
+}));
+
 app.post('/api/sonos/room/:room/volume', asyncHandler(async (req, res) => {
   await sonos.setVolume(req.params.room, req.body.volume);
   triggerSonosFastPoll([req.params.room]);
@@ -387,34 +399,17 @@ app.post('/api/sonos/room/:room/group-mute', asyncHandler(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// A saved group. No fast poll here: one that lands before Sonos has settled
+// the join would put the old grouping back on screen (setGroupMembers has
+// already shown the new one); the ZonesChanged event confirms it.
 app.post('/api/sonos/group', asyncHandler(async (req, res) => {
-  const [coordinatorName] = req.body.rooms;
-  const { succeeded, failed, dissolved } = await sonos.groupRooms(req.body.rooms);
-  // Reflect the intended grouping immediately, rather than waiting on
-  // Sonos's own join-settling time (which can genuinely take several
-  // seconds) before the UI shows anything. Only the rooms that actually
-  // joined get patched -- a room that failed (unplugged, unreachable)
-  // shouldn't show as grouped when it isn't really. Rooms dissolved out
-  // of a conflicting prior group (see resolveGroupConflicts) get
-  // patched back to being their own coordinator, so that group doesn't
-  // keep showing a member that's actually left.
-  //
-  // Deliberately NOT triggering a fast-poll burst here anymore: a burst
-  // would re-check real topology every 500ms for the next 5 seconds,
-  // and if a tick lands before Sonos has actually finished settling the
-  // join, it reports genuinely-true-but-stale "not grouped yet" data
-  // that overwrites this correct optimistic patch -- which is exactly
-  // what caused the member room to visually revert until something
-  // else forced a re-render. The real ZonesChanged event (see sonos.js)
-  // now delivers genuine confirmation the moment Sonos actually
-  // finishes, with the slow 15s baseline poll as an ultimate fallback
-  // if that event is ever missed.
-  dissolved.forEach((name) => sonos.patchCoordinatorOptimistically([name], name));
-  if (succeeded.length > 0) {
-    sonos.patchCoordinatorOptimistically([coordinatorName, ...succeeded], coordinatorName);
+  const rooms = Array.isArray(req.body.rooms) ? req.body.rooms : [];
+  try {
+    const result = await sonos.groupRooms(rooms);
+    res.json({ ok: true, ...result });
+  } finally {
+    if (broadcastNow) broadcastNow();
   }
-  if ((succeeded.length > 0 || dissolved.length > 0) && broadcastNow) broadcastNow();
-  res.json({ ok: true, succeeded, failed });
 }));
 
 app.post('/api/sonos/room/:room/ungroup', asyncHandler(async (req, res) => {
@@ -432,8 +427,7 @@ app.post('/api/sonos/room/:room/ungroup', asyncHandler(async (req, res) => {
 // Exact-membership grouping for the Group Rooms dialog: the clicked
 // room is the coordinator, checked rooms join it, unchecked current
 // members leave -- and rooms in OTHER groups that weren't touched stay
-// exactly where they are (unlike /api/sonos/group's dissolve-overlaps
-// semantics, which suit the saved-group presets).
+// exactly where they are.
 app.post('/api/sonos/room/:room/group-members', asyncHandler(async (req, res) => {
   const members = Array.isArray(req.body.members) ? req.body.members : [];
   const result = await sonos.setGroupMembers(req.params.room, members);
@@ -905,11 +899,11 @@ app.get('/api/local/incompatible', (req, res) => {
 // Sonos requires for seeking within a track. Content-Type comes from
 // our own explicit map (see localLibrary.js) rather than a generic
 // mime lookup, passed via options.headers which Express applies last.
-app.get('/stream/*', (req, res) => {
+app.get('/stream/*', asyncHandler(async (req, res) => {
   if (!localLibrary.isEnabled()) {
     return res.status(503).json({ error: 'Local Music Library is not enabled' });
   }
-  const rel = req.params[0] || '';
+  const rel = localScanner.currentPath(req.params[0] || '');
   const abs = localLibrary.resolveSafe(rel);
   if (!abs || !localLibrary.isAudioFile(abs)) {
     return res.status(404).json({ error: 'Not found' });
@@ -918,8 +912,11 @@ app.get('/stream/*', (req, res) => {
   if (badReason) {
     debugLog.warn('stream', `Speaker requested a file the scanner marked incompatible: "${rel}" -- ${badReason}. Sonos will likely refuse or skip it.`);
   }
-  sendLibraryFile(res, abs, rel);
-});
+  // Queued before its file was replaced by one that has to be converted.
+  const job = transcoder.isEnabled() ? transcodeJobForRel(rel) : null;
+  if (job) return sendConverted(req, res, job);
+  return sendLibraryFile(res, abs, rel);
+}));
 
 function sendLibraryFile(res, abs, rel) {
   res.sendFile(abs, {
@@ -952,6 +949,7 @@ transcoder.setUriResolver((uri) => {
   if (!m) return null;
   let rel;
   try { rel = decodeURIComponent(m[1]); } catch (err) { return null; }
+  rel = localScanner.currentPath(rel);
   return transcodeJobForRel(rel) || transcodeJobForRel(flacTwinOf(rel));
 });
 
@@ -961,7 +959,7 @@ transcoder.setUriResolver((uri) => {
 // address must still play, or the speaker skips the song without a word.
 // Returns the path to send as it is, or null.
 function flacTwinOf(rel) {
-  return rel.replace(/\.[^./]+$/, '.flac');
+  return localScanner.currentPath(rel.replace(/\.[^./]+$/, '.flac'));
 }
 function nativeFileForRel(rel) {
   return [rel, flacTwinOf(rel)].find((r) => localScanner.playsNatively(r)) || null;
@@ -973,7 +971,7 @@ app.get('/transcode/*', asyncHandler(async (req, res) => {
   }
   const raw = req.params[0] || '';
   if (!raw.endsWith('.flac')) return res.status(404).json({ error: 'Not found' });
-  const rel = raw.slice(0, -'.flac'.length);
+  const rel = localScanner.currentPath(raw.slice(0, -'.flac'.length));
   const native = nativeFileForRel(rel);
   if (native) {
     const abs = localLibrary.resolveSafe(native);
@@ -985,6 +983,11 @@ app.get('/transcode/*', asyncHandler(async (req, res) => {
   }
   const job = transcodeJobForRel(rel) || transcodeJobForRel(flacTwinOf(rel));
   if (!job) return res.status(404).json({ error: 'Not found' });
+  return sendConverted(req, res, job);
+}));
+
+async function sendConverted(req, res, job) {
+  const { rel } = job;
   let file;
   try {
     file = await transcoder.getConverted(job.abs, job.target, job.rel, true);
@@ -1004,7 +1007,7 @@ app.get('/transcode/*', asyncHandler(async (req, res) => {
     }
     if (err && !res.headersSent) res.status(500).end();
   });
-}));
+}
 
 // Extracted embedded covers, cached by the scanner under appdata.
 // Filenames are strictly <sha1>.<ext>, validated here, so there is no

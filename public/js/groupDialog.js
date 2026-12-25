@@ -109,13 +109,39 @@ const GroupDialog = (() => {
       return;
     }
     listEl.innerHTML = '';
-    listEl.appendChild(renderRoomRow(anchorRoom, true, true));
+    const anchorRow = renderRoomRow(anchorRoom, true, true);
+    if (rooms.some((r) => r.name !== roomName && r.coordinator === roomName)) anchorRow.appendChild(buildLeaveButton(roomName));
+    listEl.appendChild(anchorRow);
     rooms
       .filter((r) => r.name !== roomName)
       .sort((a, b) => a.name.localeCompare(b.name))
       .forEach((r) => listEl.appendChild(renderRoomRow(r, r.coordinator === roomName, r.reachable === false)));
     startingMembers = checkedMembers().join('\n');
     setReady(true);
+  }
+
+  // Takes the leading room out of its group: the others play on.
+  function buildLeaveButton(roomName) {
+    const btn = document.createElement('button');
+    btn.className = 'groupdialog__leave';
+    btn.textContent = 'Leave the group';
+    btn.setAttribute('aria-label', `Take ${roomName} out of the group; the others play on`);
+    btn.addEventListener('click', async () => {
+      if (busy) return;
+      busy = true;
+      setReady(false);
+      btn.disabled = true;
+      btn.textContent = 'Leaving\u2026';
+      const result = await gapi(`/api/sonos/room/${encodeURIComponent(roomName)}/ungroup`, { method: 'POST' });
+      if (anchor !== roomName) return;
+      busy = false;
+      if (!result.error && result.reachable !== false) { close(); return; }
+      setReady(true);
+      btn.disabled = false;
+      btn.textContent = 'Leave the group';
+      trackEl.textContent = `Couldn't take ${titleCase(roomName)} out of the group`;
+    });
+    return btn;
   }
 
   function checkedMembers() {

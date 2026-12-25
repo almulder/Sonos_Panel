@@ -634,6 +634,11 @@ button {
   border: 1px solid var(--divider);
   outline: none;
 }
+/* A wide list has room for a longer, more precise slider. */
+.roomlist { container-type: inline-size; }
+@container (min-width: 520px) { .roomrow__volslider { width: 170px; } }
+@container (min-width: 720px) { .roomrow__volslider { width: 260px; } }
+.roomrow.is-disconnected .roomrow__name { white-space: normal; }
 .roomrow__volslider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
@@ -833,6 +838,12 @@ button {
   background: transparent;
 }
 
+/* Low screens: a title of two lines pushed the buttons off the bottom. */
+@media (max-height: 860px) {
+  .sonostop--stage { padding-top: 8px; }
+  .sonostop--stage .nowplaying { gap: 18px; padding: 8px 18px; }
+}
+
 .sonostop--stage .nowplaying__art {
   --stage-art: min(46vh, 420px, max(120px, 100vh - 430px));
   width: var(--stage-art);
@@ -891,10 +902,13 @@ button {
 
 .sonostop--stage .nowplaying__body {
   align-items: center;
+  width: 100%;
 }
 
-.sonostop--stage .nowplaying__info {
+.sonostop--stage .nowplaying__info,
+.sonostop--stage .nowplaying__upnext {
   flex: none;
+  max-width: 100%;
 }
 
 .sonostop--stage .progress {
@@ -953,7 +967,14 @@ button {
   height: 6px;
   background: var(--panel-raised);
   border-radius: 3px;
-  overflow: hidden;
+}
+/* Tapped or dragged to jump in the song: a finger's height around the thin
+   line, and up and down doesn't scroll meanwhile. */
+.progress__track.is-seekable { cursor: pointer; touch-action: none; }
+.progress__track.is-seekable::after {
+  content: '';
+  position: absolute;
+  inset: -16px -4px;
 }
 
 .progress__fill {
@@ -961,6 +982,7 @@ button {
   left: 0;
   top: 0;
   height: 100%;
+  border-radius: 3px;
   width: 0%;
   background: var(--accent);
   border-radius: 3px;
@@ -1974,6 +1996,18 @@ button:focus-visible {
   accent-color: var(--amber);
   flex-shrink: 0;
 }
+.groupdialog__roomrow { display: flex; align-items: center; }
+.groupdialog__roomrow label { flex: 1; min-width: 0; }
+.groupdialog__leave {
+  flex-shrink: 0;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  padding: 9px 12px;
+}
+.groupdialog__leave:disabled { opacity: 0.5; }
 .groupdialog__loading {
   list-style: none;
   padding: 12px 6px;
@@ -2111,7 +2145,14 @@ button:focus-visible {
 .sourcepanel__actions.is-starting { animation: starting 1s ease-in-out infinite alternate; }
 @keyframes starting { to { background-color: rgba(255, 255, 255, 0.12); } }
 .sourcepanel__loading--retry { cursor: pointer; text-decoration: underline; }
-.sourcepanel__message { color: var(--amber); }
+/* Seen wherever the list is scrolled to. */
+.sourcepanel__message {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel-raised);
+  color: var(--amber);
+}
 .confirm-input { margin: 0 0 16px; }
 .confirm-btn--ok { background: var(--amber); color: #14181a; }
 .confirm-btn:disabled,
@@ -2150,8 +2191,13 @@ button:focus-visible {
   gap: 8px;
   align-items: center;
 }
+.sourcepanel__renamerow .sourcepanel__labelblock {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .sourcepanel__renameinput {
-  flex: 1;
+  flex: 1 1 160px;
   min-width: 0;
   background: var(--panel);
   border: 1px solid var(--divider);
@@ -2261,7 +2307,7 @@ button:focus-visible {
   pointer-events: none;
   z-index: 5;
 }
-.app.is-fullscreen .buildtag { display: none; }
+.app.is-fullscreen ~ .buildtag { display: none; }
 
 
 /* ---------------- Pull-to-refresh indicator (v0.15.0) ---------------- */
@@ -2468,6 +2514,21 @@ button:focus-visible {
 }
 ::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+
+/* ---------------------------------------------------------------------
+   Narrow panel: a small tablet held upright. The buttons get a row of their
+   own; beside the song they left no room for the progress bar.
+--------------------------------------------------------------------- */
+@media (max-width: 900px) {
+  html:not(.phone) .sonostop:not(.sonostop--stage) .nowplaying { flex-wrap: wrap; }
+  html:not(.phone) .sonostop:not(.sonostop--stage) .nowplaying__body { min-width: 260px; }
+  html:not(.phone) .sonostop:not(.sonostop--stage) .transport {
+    flex: 1 0 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
 }
 
 
@@ -2771,4 +2832,42 @@ html.phone .app[data-phone-pane="playing"] .view--sonos { flex-shrink: 0; min-he
   font-size: 16px;
   font-weight: 600;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+/* --- Lists on a phone: names over two lines, and room for them --- */
+html.phone .sourcepanel__item { gap: 10px; padding: 9px 8px; }
+html.phone .sourcepanel__label,
+html.phone .queuepanel__tracktitle {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+html.phone .queuepanel__item { gap: 8px; padding: 8px 8px; }
+/* The grip at the front moves a song too. */
+html.phone .queuepanel__rowbtn--move { display: none; }
+
+/* --- Phone on its side: the mini player and the volume share a row --- */
+@media (orientation: landscape) and (max-height: 500px) {
+  html.phone .app {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+  }
+  html.phone .installbanner { grid-area: 1 / 1 / 2 / 3; }
+  html.phone .content { grid-area: 2 / 1 / 3 / 3; }
+  html.phone .miniplayer { grid-area: 3 / 1 / 4 / 2; margin: 0 6px 4px; padding: 4px 8px; }
+  html.phone .miniplayer__art { width: 36px; height: 36px; }
+  html.phone .miniplayer__play { width: 38px; height: 38px; }
+  html.phone .volrail { grid-area: 3 / 2 / 4 / 3; border-top: none; background: transparent; }
+  html.phone .app[data-phone-pane="playing"] .volrail { grid-area: 3 / 1 / 4 / 3; }
+  html.phone .phonenav { grid-area: 4 / 1 / 5 / 3; }
+  html.phone .phonenav__btn { height: 40px; flex-direction: row; gap: 8px; }
+  html.phone .phonenav__icon svg { width: 20px; height: 20px; }
+  html.phone .nowplaying { flex-flow: row wrap; align-content: center; gap: 10px 18px; padding: 4px 8px; }
+  html.phone .nowplaying__art { width: min(34vw, 42dvh); height: min(34vw, 42dvh); }
+  html.phone .nowplaying__body { flex: 1 1 0; }
+  html.phone .transport { flex: 1 0 100%; }
+  html.phone .transport__btn--big { width: 52px; height: 52px; }
+  html.phone .transport__btn--big.transport__btn--main { width: 64px; height: 64px; font-size: 24px; }
 }

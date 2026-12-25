@@ -54,6 +54,7 @@ const debugLog = require('./debugLog');
 const localLibrary = require('./localLibrary');
 const localPlaylists = require('./localPlaylists');
 const transcoder = require('./transcoder');
+const textFold = require('./textFold');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 const RESCAN_SCHEDULE_RAW = (process.env.RESCAN_SCHEDULE || '').trim();
@@ -398,9 +399,27 @@ function init(options) {
       db.exec('UPDATE tracks SET added_ms = mtime_ms');
     }
     db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_added ON tracks(added_ms DESC, path)');
+    // v0.24.13: what a song can be found by (see textFold.js). Filled for the
+    // songs that were already here by fillSearchColumn().
+    if (!trackCols.includes('search')) db.exec('ALTER TABLE tracks ADD COLUMN search TEXT');
     // Song search and the A-Z song lists: both columns they look at, already
     // in the order they are shown.
-    db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_search ON tracks(title COLLATE NOCASE, artist)');
+    // A library from before gets it once every song has its search text:
+    // keeping it up to date meanwhile made that take minutes.
+    if (!db.prepare('SELECT 1 FROM tracks LIMIT 1').get()
+      || db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_tracks_find'").get()) createSearchIndex();
+    // Songs whose file is gone, to recognise them when it turns up somewhere
+    // else, and where files went: speakers keep the old address in their
+    // queues and playlists.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS gone (
+        path TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT,
+        duration_s INTEGER, added_ms INTEGER, gone_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS moved (from_path TEXT PRIMARY KEY, to_path TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_moved_to ON moved(to_path);
+      CREATE TABLE IF NOT EXISTS unused_covers (name TEXT PRIMARY KEY, since_ms INTEGER NOT NULL);
+    `);
     // The browse layer asks by COALESCE(album_artist, '') and
     // COALESCE(album, ''), which the plain column indexes above can't
     // answer: opening one album read the whole table. The expressions must
@@ -415,16 +434,16 @@ function init(options) {
       touchTrack: db.prepare('UPDATE tracks SET generation = ? WHERE path = ?'),
       upsertTrack: db.prepare(`
         INSERT INTO tracks (path, mtime_ms, size, generation, title, artist, album_artist, album,
-                            composer, genre, track_no, disc_no, year, duration_s, mime, embedded_art, art, transcode, added_ms)
+                            composer, genre, track_no, disc_no, year, duration_s, mime, embedded_art, art, transcode, added_ms, search)
         VALUES (@path, @mtime_ms, @size, @generation, @title, @artist, @album_artist, @album,
-                @composer, @genre, @track_no, @disc_no, @year, @duration_s, @mime, @embedded_art, @art, @transcode, @added_ms)
+                @composer, @genre, @track_no, @disc_no, @year, @duration_s, @mime, @embedded_art, @art, @transcode, @added_ms, @search)
         ON CONFLICT(path) DO UPDATE SET
           mtime_ms=excluded.mtime_ms, size=excluded.size, generation=excluded.generation,
           title=excluded.title, artist=excluded.artist, album_artist=excluded.album_artist,
           album=excluded.album, composer=excluded.composer, genre=excluded.genre,
           track_no=excluded.track_no, disc_no=excluded.disc_no, year=excluded.year,
           duration_s=excluded.duration_s, mime=excluded.mime, embedded_art=excluded.embedded_art,
-          art=excluded.art, transcode=excluded.transcode
+          art=excluded.art, transcode=excluded.transcode, search=excluded.search
       `),
       artRowsAfter: db.prepare('SELECT path, art, embedded_art FROM tracks WHERE path > ? ORDER BY path LIMIT 2000'),
       setArt: db.prepare('UPDATE tracks SET art = ? WHERE path = ?'),
@@ -444,7 +463,21 @@ function init(options) {
       trackDetails: db.prepare('SELECT path, title, artist, album, duration_s FROM tracks WHERE path = ?'),
       addedSince: db.prepare('SELECT path FROM tracks WHERE added_ms >= ? AND generation = ?').pluck(),
       setAdded: db.prepare('UPDATE tracks SET added_ms = ? WHERE path = ?'),
-      deleteStaleTracks: db.prepare('DELETE FROM tracks WHERE generation <> ?'),
+      deleteTrack: db.prepare('DELETE FROM tracks WHERE path = ?'),
+      allGone: db.prepare('SELECT path, title, artist, album, duration_s, added_ms, gone_ms FROM gone'),
+      saveGone: db.prepare(`INSERT OR REPLACE INTO gone (path, title, artist, album, duration_s, added_ms, gone_ms)
+        VALUES (@path, @title, @artist, @album, @duration_s, @added_ms, @gone_ms)`),
+      deleteGone: db.prepare('DELETE FROM gone WHERE path = ?'),
+      pruneGone: db.prepare('DELETE FROM gone WHERE gone_ms < ?'),
+      sameTitle: db.prepare('SELECT path, title, artist, album, duration_s FROM tracks WHERE title = ? COLLATE NOCASE AND generation = ?'),
+      // '.' to '/' is every name that goes on with a dot.
+      sameName: db.prepare("SELECT path FROM tracks WHERE path >= ? || '.' AND path < ? || '/' AND generation = ?").pluck(),
+      movedTo: db.prepare('SELECT to_path FROM moved WHERE from_path = ?').pluck(),
+      moveOn: db.prepare('UPDATE moved SET to_path = ? WHERE to_path = ?'),
+      saveMoved: db.prepare('INSERT OR REPLACE INTO moved (from_path, to_path) VALUES (?, ?)'),
+      deleteMoved: db.prepare('DELETE FROM moved WHERE from_path = ?'),
+      searchRowsAfter: db.prepare('SELECT rowid AS id, title, artist, album, album_artist, search FROM tracks WHERE rowid > ? ORDER BY rowid LIMIT 300'),
+      setSearch: db.prepare('UPDATE tracks SET search = ? WHERE rowid = ?'),
       deleteStaleIncompatible: db.prepare('DELETE FROM incompatible WHERE generation <> ?'),
       countTracks: db.prepare('SELECT COUNT(*) AS c FROM tracks'),
       countIncompatible: db.prepare('SELECT COUNT(*) AS c FROM incompatible'),
@@ -485,6 +518,7 @@ function init(options) {
     return false;
   }
   unavailableReason = null;
+  fillSearchColumn().catch((err) => debugLog.warn('scanner', `could not prepare the search: ${err.message}`));
   schedule = parseSchedule(RESCAN_SCHEDULE_RAW);
   if (schedule && !schedule.valid) {
     debugLog.warn('scanner', `RESCAN_SCHEDULE "${RESCAN_SCHEDULE_RAW}" is invalid -- expected daily@HH:MM or weekly@DAY@HH:MM. Falling back to startup scans only.`);
@@ -492,6 +526,58 @@ function init(options) {
   debugLog.info('scanner', `Library index ready at ${path.join(DATA_DIR, DB_FILENAME)} (${stmts.countTracks.get().c} tracks indexed). Rescan schedule: ${describeSchedule(schedule)}.`);
   startScheduleTicker();
   return true;
+}
+
+function createSearchIndex() {
+  db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_find ON tracks(title COLLATE NOCASE, search)');
+  db.exec('DROP INDEX IF EXISTS idx_tracks_search'); // what it replaces
+}
+
+// Songs indexed before there was a search column (or a newer fold()) get
+// theirs in small steps while everything runs. Until that's done a search
+// works out the missing ones itself, slower and without the accents.
+let searchReady = false;
+async function fillSearchColumn() {
+  const done = stmts.getMeta.get('searchFold');
+  // A version without the search column may have scanned since.
+  const { lastScan } = scanState;
+  const current = done && Number(done.value) === textFold.FOLD_VERSION
+    && (!lastScan || lastScan.searchFold === textFold.FOLD_VERSION)
+    && !stmts.getMeta.get('scanUnfinished')
+    && !db.prepare('SELECT 1 FROM tracks WHERE search IS NULL LIMIT 1').get();
+  if (current) { createSearchIndex(); searchReady = true; return; }
+  stmts.deleteMeta.run('searchFold');
+  let after = 0;
+  const update = db.transaction((rows) => {
+    const until = Date.now() + 15;
+    let n = 0;
+    for (const row of rows) {
+      const text = textFold.searchText(row);
+      if (text !== row.search) { stmts.setSearch.run(text, row.id); n += 1; }
+      after = row.id;
+      if (Date.now() >= until) break;
+    }
+    return n;
+  });
+  let filled = 0;
+  for (;;) {
+    const rows = stmts.searchRowsAfter.all(after);
+    if (rows.length === 0) break;
+    filled += update(rows);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  createSearchIndex();
+  stmts.setMeta.run('searchFold', String(textFold.FOLD_VERSION));
+  if (scanState.lastScan) {
+    scanState.lastScan.searchFold = textFold.FOLD_VERSION;
+    stmts.setMeta.run('lastScan', JSON.stringify(scanState.lastScan));
+  }
+  searchReady = true;
+  bumpLibraryVersion();
+  if (filled) debugLog.info('scanner', `Search is ready for ${filled} song(s) that were already in the library`);
+}
+function isSearchReady() {
+  return searchReady;
 }
 
 function startScheduleTicker() {
@@ -720,32 +806,31 @@ async function processFile(rel, generation, mm) {
   const guessed = localLibrary.describeTrack(rel);
   scanState.indexed += 1;
   if (!existing) newPaths.push(rel);
-  pendingOps.push({
-    kind: 'track',
-    row: {
-      path: rel,
-      mtime_ms: Math.round(stat.mtimeMs),
-      size: stat.size,
-      generation,
-      title: common.title || guessed.title,
-      artist: firstOrJoin(common.artist) || guessed.artist || null,
-      album_artist: firstOrJoin(common.albumartist) || firstOrJoin(common.artist) || guessed.artist || null,
-      album: common.album || guessed.album || null,
-      composer: firstOrJoin(common.composer),
-      genre: firstOrJoin(common.genre),
-      track_no: (common.track && common.track.no) || null,
-      disc_no: (common.disk && common.disk.no) || null,
-      year: common.year || null,
-      duration_s: Math.round((format.duration) || 0),
-      mime: transcode ? 'audio/flac' : localLibrary.contentTypeFor(rel),
-      embedded_art: common.picture && common.picture.length > 0 ? 1 : 0,
-      art: resolveArtInline(rel, common),
-      transcode,
-      // Only used for a new song. On the very first scan everything is new,
-      // so the file dates say more.
-      added_ms: firstScan ? Math.round(stat.mtimeMs) : generation
-    }
-  });
+  const row = {
+    path: rel,
+    mtime_ms: Math.round(stat.mtimeMs),
+    size: stat.size,
+    generation,
+    title: common.title || guessed.title,
+    artist: firstOrJoin(common.artist) || guessed.artist || null,
+    album_artist: firstOrJoin(common.albumartist) || firstOrJoin(common.artist) || guessed.artist || null,
+    album: common.album || guessed.album || null,
+    composer: firstOrJoin(common.composer),
+    genre: firstOrJoin(common.genre),
+    track_no: (common.track && common.track.no) || null,
+    disc_no: (common.disk && common.disk.no) || null,
+    year: common.year || null,
+    duration_s: Math.round((format.duration) || 0),
+    mime: transcode ? 'audio/flac' : localLibrary.contentTypeFor(rel),
+    embedded_art: common.picture && common.picture.length > 0 ? 1 : 0,
+    art: resolveArtInline(rel, common),
+    transcode,
+    // Only used for a new song. On the very first scan everything is new,
+    // so the file dates say more.
+    added_ms: firstScan ? Math.round(stat.mtimeMs) : generation
+  };
+  row.search = textFold.searchText(row);
+  pendingOps.push({ kind: 'track', row });
 }
 
 // ---------------------------------------------------------------------
@@ -774,7 +859,7 @@ const ART_READ_AHEAD = 16;
 const MAX_BLOCK_MS = 15;
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
-async function resolveArtPass(mm, unreadable) {
+async function resolveArtPass(mm, unreadable, coversInUse) {
   const startMs = Date.now();
   const dirs = new Map(); // dirRel -> { rows: [{path, art}], embeddedSample }
   for (let after = ''; ;) {
@@ -818,7 +903,8 @@ async function resolveArtPass(mm, unreadable) {
     } else {
       const hash = artCacheNameFor(dir);
       let cachedFile = null;
-      for (const ext of ART_EXTS) {
+      // Without a song that has a cover in it, one found here is a left-over.
+      for (const ext of d.embeddedSample ? ART_EXTS : []) {
         if (fs.existsSync(path.join(cacheDir, `${hash}.${ext}`))) { cachedFile = `${hash}.${ext}`; break; }
       }
       if (!cachedFile && d.embeddedSample) {
@@ -833,6 +919,7 @@ async function resolveArtPass(mm, unreadable) {
       }
       if (cachedFile) {
         desired = `e:${cachedFile}`;
+        coversInUse.add(cachedFile);
         counts.embedded += 1;
       } else {
         counts.none += 1;
@@ -857,6 +944,26 @@ async function resolveArtPass(mm, unreadable) {
     debugLog.info('scanner', `Art pass complete in ${summary.durationSeconds}s: ${counts.folderImages} folder image(s), ${counts.embedded} embedded (${counts.extracted} newly extracted), ${counts.none} without art, ${updates.length} row(s) corrected.`);
   }
   return summary;
+}
+
+// Extracted covers of folders that moved, went away or got a cover picture of
+// their own. Kept for a year first: speakers show the cover address a song had
+// when it was put in their queue or playlist. Only names this module makes.
+async function removeUnusedCovers(coversInUse) {
+  const cacheDir = path.join(DATA_DIR, ART_CACHE_DIRNAME);
+  const names = await fs.promises.readdir(cacheDir).catch(() => []);
+  const unused = new Set(names.filter((n) => /^[0-9a-f]{40}\.(jpg|png|gif|webp)$/.test(n) && !coversInUse.has(n)));
+  const now = Date.now();
+  const known = new Map(db.prepare('SELECT name, since_ms FROM unused_covers').raw().all());
+  const forget = db.prepare('DELETE FROM unused_covers WHERE name = ?');
+  const remember = db.prepare('INSERT INTO unused_covers (name, since_ms) VALUES (?, ?)');
+  await inSteps([...known.keys()].filter((n) => !unused.has(n)), 500, db.transaction((part) => part.forEach((n) => forget.run(n))));
+  await inSteps([...unused].filter((n) => !known.has(n)), 500, db.transaction((part) => part.forEach((n) => remember.run(n, now))));
+  let removed = 0;
+  for (const name of [...unused].filter((n) => known.has(n) && now - known.get(n) > GONE_KEEP_MS)) {
+    await fs.promises.unlink(path.join(cacheDir, name)).then(() => { removed += 1; }, () => {});
+  }
+  if (removed) debugLog.info('scanner', `Removed ${removed} cover(s) no folder has used for a year`);
 }
 
 function writeIncompatibleFile() {
@@ -903,47 +1010,129 @@ function guardAgainstVanishedMusic(generation, rowsBefore) {
   throw new Error(`${shrink.toLocaleString()} of ${tracksBefore.toLocaleString()} tracks are missing from the music folder; nothing was removed. Check the share, or refresh again if you deleted them`);
 }
 
+// `each` for every item, with the server free to answer in between.
+async function inSteps(list, size, each) {
+  for (let i = 0; i < list.length; i += size) {
+    each(list.slice(i, i + size));
+    await yieldToEventLoop();
+  }
+}
+
 // A song that was renamed, moved or replaced by another file type looks like
-// one song gone and another one added. Pairs them up, so Local Playlists
+// one song gone and another one added. Pairs them up, so playlists and queues
 // (which remember songs by file) keep the song, and it doesn't show up as
 // newly added. Only when there is no doubt: the same folder and name with
 // another ending, or the same title, artist, album and length -- one of each.
-function followMovedFiles(generation) {
+const byName = (t) => t.path.replace(/\.[^./]+$/, '').toLowerCase();
+const byTags = (t) => (t.title && t.artist ? JSON.stringify([t.title, t.artist, t.album, t.duration_s]).toLowerCase() : null);
+// Moved with another album name (a tag clean-up). The length must be known:
+// title and artist alone could be a live version.
+const bySong = (t) => (t.title && t.artist && t.duration_s ? JSON.stringify([t.title, t.artist, t.duration_s]).toLowerCase() : null);
+const GONE_KEEP_MS = 400 * 24 * 60 * 60 * 1000;
+// A song that is missing may be back soon (a disk offline, a file being
+// rewritten), so playlists go to another copy only when a scan this much
+// later still misses it.
+const COPY_AFTER_MS = 12 * 60 * 60 * 1000;
+
+// The one other file in the library with this song, if there is just one.
+function findCopy(old, generation) {
+  const base = old.path.replace(/\.[^./]+$/, '');
+  const named = stmts.sameName.all(base, base, generation).filter((p) => p.replace(/\.[^./]+$/, '') === base);
+  if (named.length === 1) return named[0];
+  const same = old.title ? stmts.sameTitle.all(old.title, generation) : [];
+  for (const keyOf of [byTags, bySong]) {
+    const key = old.duration_s ? keyOf(old) : null;
+    const found = key ? same.filter((t) => keyOf(t) === key) : [];
+    if (found.length === 1) return found[0].path;
+    if (found.length > 1) return null;
+  }
+  return null;
+}
+
+async function followMovedFiles(generation, stale) {
   // Songs a scan that didn't finish had already added are new here too.
   if (firstUnfinishedScan) newPaths = [...new Set(newPaths.concat(stmts.addedSince.all(firstUnfinishedScan, generation)))];
-  if (newPaths.length === 0) return;
-  const stale = stmts.staleTracks.all(generation);
-  if (stale.length === 0) return;
-  const added = newPaths.map((p) => stmts.trackDetails.get(p)).filter(Boolean);
-  const byName = (t) => t.path.replace(/\.[^./]+$/, '').toLowerCase();
-  const byTags = (t) => (t.title && t.artist ? JSON.stringify([t.title, t.artist, t.album, t.duration_s]).toLowerCase() : null);
-  // Moved with another album name (a tag clean-up). The length must be known:
-  // title and artist alone could be a live version.
-  const bySong = (t) => (t.title && t.artist && t.duration_s ? JSON.stringify([t.title, t.artist, t.duration_s]).toLowerCase() : null);
+  // Back where it was: nothing to look for any more.
+  await inSteps(newPaths, 500, db.transaction((part) => part.forEach((p) => stmts.deleteGone.run(p))));
+  const gone = stmts.allGone.all();
   const pairs = [];
   const used = new Set();
-  for (const keyOf of [byName, byTags, bySong]) {
-    const index = (list) => {
-      const map = new Map();
-      list.filter((t) => !used.has(t.path)).forEach((t) => {
-        const key = keyOf(t);
-        if (key) map.set(key, map.has(key) ? null : t); // null: more than one, no telling which
-      });
-      return map;
-    };
-    const to = index(added);
-    index(stale).forEach((old, key) => {
-      const now = to.get(key);
-      if (!old || !now) return;
-      used.add(old.path);
-      used.add(now.path);
-      pairs.push({ from: old.path, to: now.path, added: old.added_ms });
-    });
+  if (newPaths.length > 0 && (stale.length > 0 || gone.length > 0)) {
+    const added = [];
+    await inSteps(newPaths, 500, (part) => part.forEach((p) => { const t = stmts.trackDetails.get(p); if (t) added.push(t); }));
+    // The ones missing since this scan first, then the ones lost before it.
+    for (const lost of [stale, gone]) {
+      for (const keyOf of [byName, byTags, bySong]) {
+        const index = (list) => {
+          const map = new Map();
+          list.filter((t) => !used.has(t.path)).forEach((t) => {
+            const key = keyOf(t);
+            if (key) map.set(key, map.has(key) ? null : t); // null: more than one, no telling which
+          });
+          return map;
+        };
+        const to = index(added);
+        index(lost).forEach((old, key) => {
+          const now = to.get(key);
+          if (!old || !now) return;
+          used.add(old.path);
+          used.add(now.path);
+          pairs.push({ from: old.path, to: now.path, added: old.added_ms });
+        });
+        await yieldToEventLoop();
+      }
+    }
   }
+  // Copied first and deleted later, or a double that was cleaned up: the
+  // other file was in the library already.
+  const longGone = gone.filter((t) => !used.has(t.path) && generation - t.gone_ms >= COPY_AFTER_MS);
+  await inSteps(longGone, 100, (part) => part.forEach((old) => {
+    if (stmts.getIncompatibleRow.get(old.path)) return; // still there, only unreadable
+    const copy = findCopy(old, generation);
+    if (copy) pairs.push({ from: old.path, to: copy });
+  }));
+  await inSteps(stale.filter((t) => !used.has(t.path)), 500,
+    db.transaction((part) => part.forEach((t) => stmts.saveGone.run({ ...t, gone_ms: generation }))));
+  stmts.pruneGone.run(generation - GONE_KEEP_MS);
   if (pairs.length === 0) return;
-  db.transaction(() => pairs.forEach((p) => stmts.setAdded.run(p.added, p.to)))();
-  const inPlaylists = localPlaylists.remapPaths(pairs);
+  let inPlaylists = 0;
+  const save = db.transaction((part) => part.forEach((p) => {
+    if (p.added) stmts.setAdded.run(p.added, p.to);
+    stmts.deleteGone.run(p.from);
+    // A file that moved before now is where this one went.
+    stmts.moveOn.run(p.to, p.from);
+    stmts.saveMoved.run(p.from, p.to);
+    stmts.deleteMoved.run(p.to);
+  }));
+  await inSteps(pairs, 200, (part) => {
+    inPlaylists += localPlaylists.remapPaths(part);
+    save(part);
+  });
+  await followInPlexPlaylists(pairs);
   debugLog.info('scanner', `${pairs.length} song(s) were renamed, moved or replaced${inPlaylists ? `; ${inPlaylists} Local Playlist entr${inPlaylists === 1 ? 'y' : 'ies'} followed` : ''}`);
+}
+
+// Plex's playlists as last read, so they don't miss the moved songs until the
+// next sync. That one writes the playlists changed here again.
+async function followInPlexPlaylists(pairs) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('plex_playlists') WHERE name = 'songs_hash'").get()) return;
+  db.exec('CREATE TEMP TABLE IF NOT EXISTS just_moved (from_path TEXT PRIMARY KEY, to_path TEXT NOT NULL); DELETE FROM just_moved;');
+  const add = db.prepare('INSERT OR REPLACE INTO just_moved (from_path, to_path) VALUES (?, ?)');
+  await inSteps(pairs, 500, db.transaction((part) => part.forEach((p) => add.run(p.from, p.to))));
+  const move = db.prepare(`UPDATE plex_playlist_tracks
+    SET path = (SELECT m.to_path FROM just_moved m WHERE m.from_path = plex_playlist_tracks.path)
+    WHERE playlist_id = ? AND path IN (SELECT from_path FROM just_moved)`);
+  const reread = db.prepare('UPDATE plex_playlists SET songs_hash = NULL WHERE id = ?');
+  const ids = db.prepare('SELECT id FROM plex_playlists').pluck().all();
+  await inSteps(ids, 1, ([id]) => { if (move.run(id).changes > 0) reread.run(id); });
+  db.exec('DELETE FROM just_moved');
+}
+
+// Where a song is now: speakers go on asking for the address it had when it
+// was put in their queue or playlist.
+function currentPath(rel) {
+  if (!db || !rel || stmts.getTranscode.get(rel)) return rel;
+  return stmts.movedTo.get(rel) || rel;
 }
 
 // ---------------------------------------------------------------------
@@ -1049,11 +1238,16 @@ async function runScan() {
     stmts.keepIncompatibleUnder.run(generation, dir, dir);
   }
   guardAgainstVanishedMusic(generation, tracksBefore);
-  followMovedFiles(generation);
-  const removedTracks = stmts.deleteStaleTracks.run(generation).changes;
+  const stale = stmts.staleTracks.all(generation);
+  await followMovedFiles(generation, stale);
+  // In steps: tens of thousands at once held up panels and music for seconds.
+  await inSteps(stale, 200, db.transaction((part) => part.forEach((t) => stmts.deleteTrack.run(t.path))));
+  const removedTracks = stale.length;
   const removedIncompatible = stmts.deleteStaleIncompatible.run(generation).changes;
   bumpLibraryVersion();
-  const artPass = await resolveArtPass(mm, unreadable);
+  const coversInUse = new Set();
+  const artPass = await resolveArtPass(mm, unreadable, coversInUse);
+  if (unreadable.length === 0) await removeUnusedCovers(coversInUse);
   localPlaylists.repairPaths();
   writeIncompatibleFile();
 
@@ -1065,6 +1259,7 @@ async function runScan() {
   const tracksAdded = Math.max(0, tracksAfter - tracksBefore + removedTracks);
   scanState.lastScan = {
     revision: SCAN_REVISION,
+    searchFold: textFold.FOLD_VERSION,
     tracksAdded,
     tracksUpdated: Math.max(0, scanState.indexed - tracksAdded),
     tracksRemoved: removedTracks,
@@ -1196,6 +1391,8 @@ module.exports = {
   getIncompatibleReasonForUri,
   getTranscodeTarget,
   playsNatively,
+  currentPath,
+  isSearchReady,
   isAvailable,
   // exported for direct testing
   evaluateCompatibility,

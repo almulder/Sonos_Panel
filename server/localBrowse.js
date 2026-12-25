@@ -41,6 +41,7 @@ const debugLog = require('./debugLog');
 const localLibrary = require('./localLibrary');
 const localScanner = require('./localScanner');
 const localPlaylists = require('./localPlaylists');
+const { fold, foldDiacritics, words } = require('./textFold');
 
 const SEP = '\u001f';
 // Indexes bigger than this split into A-Z/# letter buckets instead of a
@@ -77,9 +78,6 @@ function available() {
 function stripArticles(str) {
   return String(str || '').replace(/^(the|a|an)\s+/i, '');
 }
-function foldDiacritics(str) {
-  try { return str.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch (err) { return str; }
-}
 function bucketLetter(str) {
   const c = (foldDiacritics(stripArticles(String(str || '').trim())).charAt(0) || '').toUpperCase();
   return /^[A-Z]$/.test(c) ? c : '#';
@@ -90,9 +88,15 @@ function sortKey(str) {
 function splitValues(joined) {
   return String(joined || '').split(/;\s*/).map((v) => v.trim()).filter(Boolean);
 }
-// For searching: case and accents don't matter.
-function fold(str) {
-  return foldDiacritics(String(str || '')).toLowerCase();
+// For searching: every word typed is somewhere in the (folded) text.
+function matcher(term) {
+  const all = words(term);
+  return (text) => all.length > 0 && all.every((w) => text.includes(w));
+}
+// Names that are the same but for quotes, accents or capitals ("Guns N' Roses"
+// and "Guns N’ Roses") are one artist, one album.
+function sameKey(name) {
+  return fold(name) || String(name || '');
 }
 
 // Everything worked out from the index is kept until the scanner says the
@@ -124,19 +128,75 @@ function memoRecent(key, build) {
 }
 
 function artistIndex() {
-  return memoIndex('artists', () => prep(
-    "SELECT COALESCE(album_artist, '') AS name, MAX(art) AS art FROM tracks GROUP BY COALESCE(album_artist, '')"
-  ).all()
-    .map((r) => ({ name: r.name, art: r.art, letter: bucketLetter(r.name), key: sortKey(r.name), fold: fold(r.name) }))
-    .sort((a, b) => a.key.localeCompare(b.key)));
+  return memoIndex('artists', () => {
+    const byKey = new Map();
+    prep("SELECT COALESCE(album_artist, '') AS name, MAX(art) AS art, COUNT(*) AS n FROM tracks GROUP BY COALESCE(album_artist, '')").all()
+      .forEach((r) => {
+        const same = sameKey(r.name);
+        const a = byKey.get(same);
+        if (!a) { byKey.set(same, { ...r, names: [r.name] }); return; }
+        a.names.push(r.name);
+        if (r.n > a.n) { a.name = r.name; a.n = r.n; } // the spelling most songs have
+        if ((r.art || '') > (a.art || '')) a.art = r.art;
+      });
+    return [...byKey.values()]
+      .map((a) => ({ name: a.name, names: a.names, art: a.art, letter: bucketLetter(a.name), key: sortKey(a.name), fold: fold(a.name) }))
+      .sort((a, b) => a.key.localeCompare(b.key));
+  });
+}
+// One row per album: rows of { artist, album, art, year?, n } whose names
+// differ only in their quotes, accents or capitals are put together.
+function mergeAlbums(rows) {
+  const byKey = new Map();
+  rows.forEach((r) => {
+    const same = `${sameKey(r.artist)}${SEP}${sameKey(r.album)}`;
+    const a = byKey.get(same);
+    if (!a) { byKey.set(same, { ...r }); return; }
+    if (r.n > a.n) { a.artist = r.artist; a.album = r.album; a.n = r.n; }
+    if ((r.art || '') > (a.art || '')) a.art = r.art;
+    if (r.year && (!a.year || r.year < a.year)) a.year = r.year;
+  });
+  return [...byKey.values()];
 }
 function albumIndex() {
-  return memoIndex('albums', () => prep(
-    "SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art FROM tracks GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')"
-  ).all()
-    .map((r) => ({ artist: r.artist, album: r.album, art: r.art, letter: bucketLetter(r.album), key: sortKey(r.album), fold: fold(r.album) }))
+  return memoIndex('albums', () => mergeAlbums(prep(
+    "SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art, COUNT(*) AS n FROM tracks GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')"
+  ).all())
+    .map((r) => ({ artist: r.artist, album: r.album, art: r.art, letter: bucketLetter(r.album), key: sortKey(r.album), fold: fold(r.album), foldArtist: fold(r.artist) }))
     .sort((a, b) => a.key.localeCompare(b.key)));
 }
+// Every spelling of an artist, or of an album by those artists, in the files.
+function artistSpellings(artist) {
+  const byKey = memoIndex('artistSpellings', () => new Map(artistIndex().map((a) => [sameKey(a.name), a.names])));
+  return byKey.get(sameKey(artist)) || [artist];
+}
+const ARTIST_IS = "COALESCE(album_artist, '') IN (SELECT value FROM json_each(?))";
+function albumSpellings(artist, album) {
+  const same = sameKey(album);
+  const found = prep(`SELECT DISTINCT COALESCE(album, '') AS album FROM tracks WHERE ${ARTIST_IS}`)
+    .all(JSON.stringify(artistSpellings(artist))).map((r) => r.album).filter((a) => sameKey(a) === same);
+  return found.length > 0 ? found : [album];
+}
+// Albums by title; with more words typed they may be the artist's too.
+function albumMatcher(term) {
+  const all = words(term);
+  return (a) => all.length > 0 && all.some((w) => a.fold.includes(w)) && all.every((w) => a.fold.includes(w) || a.foldArtist.includes(w));
+}
+// Songs with every word somewhere in title, artist or album. A title that
+// starts with what was typed comes first.
+function songSearch(term) {
+  // Until every song has its search text (see fillSearchColumn).
+  const text = localScanner.isSearchReady() ? 'search'
+    : "COALESCE(search, lower(COALESCE(title, '') || char(10) || COALESCE(artist, '') || char(10) || COALESCE(album, '')))";
+  const all = words(term);
+  const start = fold(term);
+  return {
+    where: all.length > 0 ? all.map(() => `instr(${text}, ?) > 0`).join(' AND ') : '0',
+    order: `substr(${text}, 1, ${[...start].length}) <> ?, title COLLATE NOCASE`,
+    params: [...all, start]
+  };
+}
+
 // Multi-value tags ("Lennon; McCartney", "Electronic; Ambient") fold
 // into separate entries with combined counts.
 function splitIndex(column) {
@@ -202,9 +262,13 @@ function selectionFor(containerId) {
   const [a, b] = parsed.args;
   switch (parsed.cat) {
     case 'ARTISTTRACKS':
-      return { where: "COALESCE(album_artist, '') = ?", params: [a], order: `album COLLATE NOCASE, ${ALBUM_ORDER}` };
+      return { where: ARTIST_IS, params: [JSON.stringify(artistSpellings(a))], order: `album COLLATE NOCASE, ${ALBUM_ORDER}` };
     case 'ALBUM':
-      return { where: "COALESCE(album_artist, '') = ? AND COALESCE(album, '') = ?", params: [a, b || ''], order: ALBUM_ORDER };
+      return {
+        where: `${ARTIST_IS} AND COALESCE(album, '') IN (SELECT value FROM json_each(?))`,
+        params: [JSON.stringify(artistSpellings(a)), JSON.stringify(albumSpellings(a, b || ''))],
+        order: ALBUM_ORDER
+      };
     case 'GENRETRACKS':
       return { where: splitMatch('genre'), params: splitMatchParams('genre', a), order: `artist COLLATE NOCASE, album COLLATE NOCASE, ${ALBUM_ORDER}` };
     case 'COMPOSER':
@@ -384,22 +448,20 @@ function listSelection(containerId, start, limit) {
 }
 
 function artistAlbums(artist, start, limit) {
-  return pagedQuery(
-    `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tracks WHERE COALESCE(album_artist, '') = ? GROUP BY COALESCE(album, ''))`,
-    `SELECT COALESCE(album, '') AS album, MAX(art) AS art, MIN(year) AS year
-     FROM tracks WHERE COALESCE(album_artist, '') = ? GROUP BY COALESCE(album, '')
-     ORDER BY year IS NULL, year, album COLLATE NOCASE LIMIT ? OFFSET ?`,
-    [artist], start, limit,
-    (r) => albumItem(artist, r.album, r.art)
-  );
+  const albums = memoRecent(`artistAlbums|${artist}`, () => mergeAlbums(prep(
+    `SELECT ? AS artist, COALESCE(album, '') AS album, MAX(art) AS art, MIN(year) AS year, COUNT(*) AS n
+     FROM tracks WHERE ${ARTIST_IS} GROUP BY COALESCE(album, '')`
+  ).all(artist, JSON.stringify(artistSpellings(artist))))
+    .sort((x, y) => (x.year || Infinity) - (y.year || Infinity) || sortKey(x.album).localeCompare(sortKey(y.album))));
+  return pageFolded(albums, (r) => albumItem(artist, r.album, r.art), start, limit);
 }
 
 function genreAlbums(genre, start, limit) {
-  const albums = memoRecent(`genreAlbums|${genre}`, () => prep(
-    `SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art
+  const albums = memoRecent(`genreAlbums|${genre}`, () => mergeAlbums(prep(
+    `SELECT COALESCE(album_artist, '') AS artist, COALESCE(album, '') AS album, MAX(art) AS art, COUNT(*) AS n
      FROM tracks WHERE ${splitMatch('genre')} GROUP BY COALESCE(album_artist, ''), COALESCE(album, '')
      ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE`
-  ).all(...splitMatchParams('genre', genre)));
+  ).all(...splitMatchParams('genre', genre))));
   return pageFolded(albums, (r) => albumItem(r.artist, r.album, r.art), start, limit);
 }
 
@@ -550,7 +612,8 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
           albumArtUrl: artUrl(a.art)
         });
         if (search !== undefined) {
-          idx = idx.filter((a) => a.fold.includes(fold(search)));
+          const hit = matcher(search);
+          idx = idx.filter((a) => hit(a.fold));
           return pageFolded(idx, toItem, safeStart, safeLimit);
         }
         if (args) {
@@ -589,7 +652,7 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
         let idx = albumIndex();
         const toItem = (a) => albumItem(a.artist, a.album, a.art);
         if (search !== undefined) {
-          idx = idx.filter((a) => a.fold.includes(fold(search)));
+          idx = idx.filter(albumMatcher(search));
           return pageFolded(idx, toItem, safeStart, safeLimit);
         }
         if (args) {
@@ -605,11 +668,8 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
       }
       case 'TRACKS': {
         if (search !== undefined) {
-          return listTracks(
-            "(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\')",
-            [likePattern(search), likePattern(search)],
-            'title COLLATE NOCASE', safeStart, safeLimit
-          );
+          const songs = songSearch(search);
+          return listTracks(songs.where, songs.params, songs.order, safeStart, safeLimit);
         }
         if (args) return listSelection(containerId, safeStart, safeLimit);
         // Songs is always bucketed -- a flat 160k-row list helps nobody.
@@ -625,8 +685,8 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
       case 'GENRES': {
         let idx = splitIndex('genre');
         if (search !== undefined) {
-          const term = String(search).toLowerCase();
-          idx = idx.filter((g) => g.name.toLowerCase().includes(term));
+          const hit = matcher(search);
+          idx = idx.filter((g) => hit(fold(g.name)));
         }
         return pageFolded(idx, (g) => ({ id: `L:GENRE${SEP}${g.name}`, title: g.name, browsable: true }), safeStart, safeLimit);
       }
@@ -636,8 +696,8 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
         let idx = splitIndex('composer');
         const toItem = (c) => ({ id: `L:COMPOSER${SEP}${c.name}`, title: c.name, browsable: true });
         if (search !== undefined) {
-          const term = String(search).toLowerCase();
-          return pageFolded(idx.filter((c) => c.name.toLowerCase().includes(term)), toItem, safeStart, safeLimit);
+          const hit = matcher(search);
+          return pageFolded(idx.filter((c) => hit(fold(c.name))), toItem, safeStart, safeLimit);
         }
         if (args) {
           return pageFolded(idx.filter((c) => c.letter === args[0]), toItem, safeStart, safeLimit);
@@ -659,8 +719,8 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
       case 'LOCALPLAYLISTS': {
         let lists = localPlaylists.list();
         if (search !== undefined) {
-          const term = String(search).toLowerCase();
-          lists = lists.filter((p) => p.title.toLowerCase().includes(term));
+          const hit = matcher(search);
+          lists = lists.filter((p) => hit(fold(p.title)));
         }
         return page(lists.slice(safeStart, safeStart + safeLimit), lists.length, safeStart);
       }
@@ -685,17 +745,17 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
         // page total -- refine the term rather than paging deep.
         if (search === undefined || !String(search).trim()) return page([], 0, safeStart);
         const items = memoRecent(`all|${search}`, () => {
-          const term = fold(search);
-          const artists = artistIndex().filter((a) => a.name && a.fold.includes(term)).slice(0, 30).map((a) => ({
+          const hit = matcher(search);
+          const artists = artistIndex().filter((a) => a.name && hit(a.fold)).slice(0, 30).map((a) => ({
             id: `L:ARTIST${SEP}${a.name}`, title: a.name, browsable: true, artist: 'Artist', albumArtUrl: artUrl(a.art)
           }));
-          const albums = albumIndex().filter((a) => a.album && a.fold.includes(term)).slice(0, 40).map((a) => ({
+          const albums = albumIndex().filter(albumMatcher(search)).slice(0, 40).map((a) => ({
             ...albumItem(a.artist, a.album, a.art), artist: `Album \u00b7 ${a.artist || 'Unknown Artist'}`
           }));
-          const pat = likePattern(search);
+          const songs = songSearch(search);
           const ids = prep(
-            "SELECT rowid AS id FROM tracks WHERE (title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\') ORDER BY title COLLATE NOCASE LIMIT ?"
-          ).all(pat, pat, PAGE_LIMIT - artists.length - albums.length).map((r) => r.id);
+            `SELECT rowid AS id FROM tracks WHERE ${songs.where} ORDER BY ${songs.order} LIMIT ?`
+          ).all(...songs.params, PAGE_LIMIT - artists.length - albums.length).map((r) => r.id);
           return [...artists, ...albums, ...readRows(ids).map(trackItem)];
         });
         return page(items.slice(safeStart, safeStart + safeLimit), items.length, safeStart);

@@ -230,7 +230,19 @@ const SonosView = (() => {
   const progress = createProgressBar({
     elapsedEl: document.getElementById('sonosElapsed'),
     remainingEl: document.getElementById('sonosRemaining'),
-    fillEl: document.getElementById('sonosProgressFill')
+    fillEl: document.getElementById('sonosProgressFill'),
+    trackEl: document.getElementById('sonosProgressTrack'),
+    async onSeek(seconds, putBack) {
+      const room = focusedRoom;
+      if (!room) return;
+      const result = await send(roomUrl('seek', room), { seconds });
+      if (room !== focusedRoom) return;
+      if (result.error) {
+        putBack();
+        showNotice("Can't jump to that point right now");
+      }
+      scheduleNowPlayingRefresh(1500);
+    }
   });
 
   let rooms = [];
@@ -934,8 +946,11 @@ const SonosView = (() => {
     if (groupBusy) return;
     groupBusy = true;
     const plays = (n) => rooms.some((x) => x.name === n && x.coordinator === n && x.playing);
-    const lead = (group.rooms.includes(focusedRoom) && plays(focusedRoom) && focusedRoom)
+    const isOn = (n) => rooms.some((x) => x.name === n && x.reachable !== false);
+    let lead = (group.rooms.includes(focusedRoom) && plays(focusedRoom) && focusedRoom)
       || group.rooms.find(plays)
+      || (group.rooms.includes(focusedRoom) && isOn(focusedRoom) && focusedRoom)
+      || group.rooms.find(isOn)
       || group.rooms[0];
     showingGroupsPanel = false;
     render();
@@ -946,6 +961,7 @@ const SonosView = (() => {
       showNotice(`Couldn't make the group ${group.name}`);
       return;
     }
+    lead = result.coordinator || lead;
     expandedCoordinators.add(lead);
     if (group.rooms.includes(focusedRoom) && focusedRoom !== lead) selectFocusedRoom(lead);
     else render();
@@ -2110,7 +2126,7 @@ const SonosView = (() => {
     }
 
     if (group.isLocalLibraryRoot) {
-      await loadView('Network Music Library', '/api/local/library-categories',
+      await loadView('Local Library', '/api/local/library-categories',
         (data) => renderLibraryCategories(data.categories || [], LOCAL_LIBRARY_GROUP));
       return;
     }
@@ -2336,7 +2352,7 @@ const SonosView = (() => {
     sourcePanelItems.appendChild(playlistSectionHeader('Local Playlists', 'source-playlist'));
     if (data.enabled === false) {
       sourcePanelItems.insertAdjacentHTML('beforeend',
-        '<li class="sourcepanel__loading">Local Playlists need the Local Music Library (map "Music Path" in the template).</li>');
+        '<li class="sourcepanel__loading">Local Playlists need the Local Library (map "Music Path" in the template).</li>');
     } else {
       sourcePanelItems.appendChild(buildNewPlaylistRow());
       local.forEach((item) => {
@@ -2413,7 +2429,8 @@ const SonosView = (() => {
   function inUseRoomsForRow(li) {
     const d = li.dataset;
     let hits;
-    if (d.inuseRoot === 'playlists') hits = sourcesInUse.filter((u) => u.playlistId);
+    if (d.inuseRoot === 'plex') hits = sourcesInUse.filter((u) => /^L:PLEXPLAYLIST/.test(u.playlistId || ''));
+    else if (d.inuseRoot) hits = sourcesInUse.filter((u) => /^(SQ:|L:LOCALPLAYLIST)/.test(u.playlistId || ''));
     else if (d.inusePlaylist) hits = sourcesInUse.filter((u) => u.playlistId === d.inusePlaylist);
     else if (d.inuseUri) hits = sourcesInUse.filter((u) => u.uri && sameFavUri(u.uri, d.inuseUri));
     else if (d.inuseGroup && d.inuseSn !== undefined) hits = sourcesInUse.filter((u) => u.group === d.inuseGroup && String(u.sn) === d.inuseSn);
@@ -2442,6 +2459,8 @@ const SonosView = (() => {
     if (!item) return;
     if (item.isPlaylistRoot) {
       li.dataset.inuseRoot = 'playlists';
+    } else if (item.isPlexPlaylistsRoot) {
+      li.dataset.inuseRoot = 'plex';
     } else if (item.id && /^(SQ:\d+|L:(LOCAL|PLEX)PLAYLIST\u001f)/.test(String(item.id)) && item.browsable) {
       li.dataset.inusePlaylist = String(item.id);
     } else if (item.isAccountEntry) {
@@ -2550,7 +2569,7 @@ const SonosView = (() => {
     const playlists = data.local || [];
     list.innerHTML = '';
     if (data.enabled === false) {
-      list.innerHTML = '<div class="savegroup-checking">Local Playlists need the Local Music Library.</div>';
+      list.innerHTML = '<div class="savegroup-checking">Local Playlists need the Local Library.</div>';
       return;
     }
 
@@ -2780,6 +2799,25 @@ const SonosView = (() => {
     return runLibrarySearch(state.term, true);
   }
 
+  // Back to where someone was in a list, with everything already loaded.
+  // Loaded afresh only when the library changed in the meantime.
+  let libraryChanges = 0;
+  function returnToList(state) {
+    if (state.items.length === 0 || state.changes !== libraryChanges) return reopenList(state);
+    if (state.term) {
+      showLibrarySearch(state.categoryId, state.title);
+      sourceSearchInput.value = state.term;
+    } else if (isSearchableCategory(state.categoryId) && state.containerId === state.categoryId) {
+      showLibrarySearch(state.categoryId, state.title);
+    } else {
+      hideLibrarySearch();
+    }
+    state.seq = startView(state.term ? `${state.title}: ${state.term}` : state.title);
+    renderLibraryItems(state);
+    sourcePanelItems.scrollTop = state.scrollTop || 0;
+    return undefined;
+  }
+
   async function showLibraryContainer(containerId, title, categoryId, keepSearchBox) {
     startView(title);
     // The search box stays put at the category level and disappears once
@@ -2801,6 +2839,7 @@ const SonosView = (() => {
   async function loadLibraryPage(state) {
     if (state.loading) return;
     state.loading = true;
+    if (state.changes === undefined) state.changes = libraryChanges;
     let data;
     try {
       data = await api(`${roomUrl('browse-container')}?id=${encodeURIComponent(state.containerId)}&start=${state.nextStart}`);
@@ -2902,7 +2941,7 @@ const SonosView = (() => {
       li.className = 'sourcepanel__item';
 
       li.appendChild(playlistArt(item));
-      if (state.categoryId === 'SQ:') markInUse(li, item);
+      if (state.categoryId === 'SQ:' || (item.browsable && state.containerId === 'L:PLEXPLAYLISTS')) markInUse(li, item);
 
       const labelBlock = document.createElement('div');
       labelBlock.className = 'sourcepanel__labelblock';
@@ -2924,7 +2963,8 @@ const SonosView = (() => {
         chevron.textContent = '\u203A';
         li.appendChild(chevron);
         li.addEventListener('click', () => {
-          backStack.push(() => reopenList(state));
+          state.scrollTop = sourcePanelItems.scrollTop;
+          backStack.push(() => returnToList(state));
           updateBackButtonVisibility();
           showLibraryContainer(item.id, item.title, state.categoryId);
         });
@@ -3227,6 +3267,7 @@ const SonosView = (() => {
     // Favorites or playlists changed somewhere: the list on screen follows,
     // without moving anyone who is in the middle of browsing.
     handleLibraryChanged() {
+      libraryChanges += 1;
       clearTimeout(libraryChangedTimer);
       libraryChangedTimer = setTimeout(() => { if (reloadQuietly) reloadQuietly(); }, 500);
     },

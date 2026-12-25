@@ -3,6 +3,38 @@
 The plain-words list of what each release added or fixed. Newest first. Everything the panel can do today is in
 [FEATURES.md](FEATURES.md).
 
+## 0.24.13 · Dec 25, 2026
+Everything found in a full recheck of the code and the screens.
+
+- **Jump to any point in a song:** tap or drag the progress bar. Previous on
+  the first song of a list starts it again instead of giving an error
+- **Search finds it however it's typed:** curly or straight apostrophes,
+  accents and capitals no longer matter ("dont stop", "beyonce", "deja vu"),
+  and artist and song can be typed together ("queen bohemian"). An artist or
+  album spelled in two such ways is now one entry
+- **Saved groups** move only their own rooms, so other rooms play on, and
+  still work when the first room is switched off
+- **Leave the group:** the leading room can be taken out from Group Rooms
+  while the others play on
+- **Moved songs** are followed in more cases: files moved while a scan runs,
+  or copied first and deleted later (from the first scan at least 12 hours
+  after the one that missed them). Speaker queues, Sonos playlists and Plex
+  playlists follow them too
+- **Back** returns to where you were in a long list
+- **The playing dot** also marks Local and Plex playlists
+- **Messages** in a list show wherever you have scrolled to
+- **Screens:** long titles fit in full screen, small upright tablets have a
+  progress bar again, phones show whole song names and more rooms when held
+  sideways, room volume sliders are longer on wide screens, and the buttons
+  when renaming a playlist sit side by side
+- **Screensaver** no longer covers another tab while you use it, and
+  `SCREENSAVER_TIMEOUT_SECONDS=0` turns it off
+- **Scans** that remove many songs no longer hold up the panel, and covers
+  no folder has used for a year are cleaned up. Some replaced covers show sooner
+- **Theme Color** is a field in the Unraid template
+- What was called Network Music Library or Local Music Library is now
+  **Local Library** everywhere
+
 ## 0.24.12 · Dec 25, 2026
 - Songs stay in Local Playlists when their file moves and the album name
   changes at the same time, as a tag clean-up does
@@ -211,7 +243,7 @@ A large clean-up after a full review of the code.
   the first time they're played, or as soon as they're queued. The
   converted copy is cached, so seeking and gapless playback work as
   normal. Needs ffmpeg, which the Docker image now includes (see
-  [Converting files Sonos can't play](#converting-files-sonos-cant-play))
+  [Converting files Sonos can't play](README.md#converting-files-sonos-cant-play))
 
 ## 0.20.0 · Nov 16, 2026
 - **Plex playlists in the Local Library**: set `PLEX_URL` and
@@ -221,7 +253,7 @@ A large clean-up after a full review of the code.
   to the same file in your Music Path and streamed by the panel, so
   there's no Sonos index or playlist size limit. Plex stays the master
   copy -- edit playlists in Plex and the panel follows (see
-  [Plex playlists](#plex-playlists))
+  [Plex playlists](README.md#plex-playlists))
 
 ## 0.19.0 · Nov 1, 2026
 - **Refresh speakers without restarting**: a refresh button at the far
@@ -257,7 +289,7 @@ A large clean-up after a full review of the code.
   GPU, so it stays smooth with the new glow on lower-powered tablets
 - **Developer builds**: work in progress is published as a separate
   `:dev` image from the `develop` branch (see
-  [Running on Unraid](#running-on-unraid-recommended)); `:latest` only
+  [Running on Unraid](README.md#running-on-unraid-recommended)); `:latest` only
   changes with releases like this one
 
 ## 0.18.2 · Oct 26, 2026
