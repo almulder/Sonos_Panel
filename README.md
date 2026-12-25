@@ -228,6 +228,11 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.12 - Dec 25, 2026
+
+- Songs stay in Local Playlists when their file moves and the album name
+  changes at the same time, as a tag clean-up does
+
 ### Updated: v0.24.11 - Dec 24, 2026
 
 Fixes from another check of the whole panel.

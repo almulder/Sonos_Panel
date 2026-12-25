@@ -917,9 +917,12 @@ function followMovedFiles(generation) {
   const added = newPaths.map((p) => stmts.trackDetails.get(p)).filter(Boolean);
   const byName = (t) => t.path.replace(/\.[^./]+$/, '').toLowerCase();
   const byTags = (t) => (t.title && t.artist ? JSON.stringify([t.title, t.artist, t.album, t.duration_s]).toLowerCase() : null);
+  // Moved with another album name (a tag clean-up). The length must be known:
+  // title and artist alone could be a live version.
+  const bySong = (t) => (t.title && t.artist && t.duration_s ? JSON.stringify([t.title, t.artist, t.duration_s]).toLowerCase() : null);
   const pairs = [];
   const used = new Set();
-  for (const keyOf of [byName, byTags]) {
+  for (const keyOf of [byName, byTags, bySong]) {
     const index = (list) => {
       const map = new Map();
       list.filter((t) => !used.has(t.path)).forEach((t) => {
