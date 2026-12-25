@@ -55,6 +55,7 @@ function init(database, helpers) {
         metadata TEXT
       );
       CREATE INDEX IF NOT EXISTS pl.idx_lpt_order ON local_playlist_tracks (playlist_id, position, entry);
+      CREATE INDEX IF NOT EXISTS pl.idx_lpt_path ON local_playlist_tracks (path);
     `);
   } catch (err) {
     debugLog.error('playlists', `Local Playlists could not open ${path.join(DATA_DIR, FILE)}: ${err.message}`);
@@ -101,7 +102,6 @@ function list() {
   if (!db) return [];
   const rows = db.prepare(`
     SELECT p.id, p.title,
-      (SELECT COUNT(*) FROM ${FROM} WHERE lpt.playlist_id = p.id AND ${VISIBLE}) AS songs,
       (SELECT COALESCE(t.art, '') || CHAR(31) || COALESCE(lpt.art_url, '') FROM ${FROM}
          WHERE lpt.playlist_id = p.id AND ${VISIBLE}
            AND ((t.art IS NOT NULL AND t.art <> '') OR (lpt.art_url IS NOT NULL AND lpt.art_url <> ''))
@@ -110,6 +110,7 @@ function list() {
     ORDER BY p.title COLLATE NOCASE
   `).all();
   return rows.map((r) => {
+    const songs = countSongs(r.id);
     let albumArtUrl = null;
     if (r.art) {
       const [libArt, extArt] = r.art.split(SEP);
@@ -118,8 +119,8 @@ function list() {
     return {
       id: containerId(r.id),
       title: r.title,
-      artist: `${r.songs} song${r.songs === 1 ? '' : 's'}`,
-      count: r.songs,
+      artist: `${songs} song${songs === 1 ? '' : 's'}`,
+      count: songs,
       browsable: true,
       albumArtUrl
     };
@@ -194,7 +195,10 @@ function addItems(id, items) {
     let pos = (db.prepare('SELECT MAX(position) AS m FROM pl.local_playlist_tracks WHERE playlist_id = ?').get(n).m || 0) + 1;
     for (const it of items) {
       if (!it || !it.uri) { skipped += 1; continue; }
-      const rel = pathFromUri(it.uri);
+      let rel = pathFromUri(it.uri);
+      // Queued while it still had to be converted, replaced by a .flac since:
+      // that is what plays at the old address (see flacTwinOf in index.js).
+      if (rel && !byPath.get(rel) && /\/transcode\//.test(it.uri)) rel = rel.replace(/\.[^./]+$/, '.flac');
       if (rel && byPath.get(rel)) {
         insert.run(n, pos++, rel, null, null, null, null, null, null);
       } else if (rel) {
@@ -286,11 +290,9 @@ function removeAt(id, index, entry) {
 function remapPaths(pairs) {
   if (!db) return 0;
   let changed = 0;
-  // By a list of all paths in use: there is no index on path here.
-  const inUse = new Set(db.prepare('SELECT DISTINCT path FROM pl.local_playlist_tracks WHERE path IS NOT NULL').pluck().all());
   const update = db.prepare('UPDATE pl.local_playlist_tracks SET path = ? WHERE path = ?');
   db.transaction(() => {
-    pairs.forEach((p) => { if (inUse.has(p.from)) changed += update.run(p.to, p.from).changes; });
+    pairs.forEach((p) => { changed += update.run(p.to, p.from).changes; });
   })();
   return changed;
 }
@@ -348,30 +350,49 @@ async function shuffled(id, limit) {
   return items.slice(0, limit);
 }
 
-// Counting a playlist of hundreds of thousands of songs for every page was
-// most of the work; kept until the playlist or the library changes.
+// Counting a playlist of hundreds of thousands of songs for every page, and
+// walking past all the rows before it, was most of the work. Both are kept
+// until the playlist or the library changes: the number of songs, and for the
+// playlists opened last, which entries they are in order.
 const counts = new Map(); // playlist -> { key, total }
+const orders = new Map(); // playlist -> { key, entries }
+const ORDERS_KEPT = 4;
 let libraryVersionFn = () => 0;
-function countSongs(n) {
+function versionOf(n) {
   const row = db.prepare('SELECT updated_ms FROM pl.local_playlists WHERE id = ?').get(n);
-  const key = `${row ? row.updated_ms : 0}:${libraryVersionFn()}`;
+  return {
+    key: `${row ? row.updated_ms : 0}:${libraryVersionFn()}`,
+    // A second edit within the same millisecond has the same stamp.
+    settled: !!row && Date.now() - row.updated_ms > 1000
+  };
+}
+function countSongs(n) {
+  const { key, settled } = versionOf(n);
   const cached = counts.get(n);
-  // A second edit within the same millisecond has the same stamp.
-  if (cached && cached.key === key && row && Date.now() - row.updated_ms > 1000) return cached.total;
+  if (cached && cached.key === key && settled) return cached.total;
   const total = db.prepare(`SELECT COUNT(*) AS c FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}`).get(n).c;
   counts.set(n, { key, total });
   return total;
+}
+function entriesInOrder(n) {
+  const { key, settled } = versionOf(n);
+  const cached = orders.get(n);
+  orders.delete(n);
+  const entries = cached && cached.key === key && settled ? cached.entries
+    : db.prepare(`SELECT lpt.entry FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE} ORDER BY lpt.position, lpt.entry`).pluck().all(n);
+  orders.set(n, { key, entries });
+  if (orders.size > ORDERS_KEPT) orders.delete(orders.keys().next().value);
+  return entries;
 }
 
 // One page of a playlist's songs, as browse items.
 function tracksPage(id, start, limit) {
   if (!db) return { items: [], total: 0 };
-  const n = parseId(id);
-  const rows = db.prepare(`
-    SELECT ${ITEM_COLUMNS}
-    FROM ${FROM} WHERE lpt.playlist_id = ? AND ${VISIBLE}
-    ORDER BY lpt.position, lpt.entry LIMIT ? OFFSET ?`).all(n, limit, start);
-  return { items: rows.map(entryItem), total: countSongs(n) };
+  const entries = entriesInOrder(parseId(id));
+  const rows = db.prepare(`SELECT ${ITEM_COLUMNS} FROM ${FROM}
+    WHERE lpt.entry IN (SELECT value FROM json_each(?)) AND ${VISIBLE}
+    ORDER BY lpt.position, lpt.entry`).all(JSON.stringify(entries.slice(start, start + limit)));
+  return { items: rows.map(entryItem), total: entries.length };
 }
 
 module.exports = {

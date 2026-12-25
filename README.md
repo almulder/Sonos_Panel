@@ -228,6 +228,28 @@ PoE panel whose CPU is ~13x slower than a laptop):
   normal. Needs ffmpeg, which the Docker image now includes (see
   [Converting files Sonos can't play](#converting-files-sonos-cant-play))
 
+### Updated: v0.24.11 - Dec 24, 2026
+
+Fixes from another check of the whole panel.
+
+- **No sudden loud volume** when you switch to a grouped room: the big
+  slider shows that group's level at once, not the last room's
+- **A long playlist stops loading** when you start something else in the
+  Sonos app, instead of adding its songs to the new queue. Take the lead
+  room out of a group and the rest of the playlist goes with the others
+- **Albums in "CD 1" and "CD 2" folders** can be queued from Folders, and
+  artists, genres and composers of the Sonos Music Library can be played
+- **Songs aren't lost from the library** when a disk or share has a passing
+  problem during a scan, and moved songs stay in Local Playlists even if
+  the scan was cut short
+- **Very large Local Playlists** open faster and no longer freeze the panel
+  when many of their songs are moved
+- **Songs that need converting** are done first when a speaker is waiting
+- **The Queue tab** keeps up while a long playlist is loading
+- **Speakers**: found again by themselves when they all get new addresses.
+  Changes made in the Sonos app keep coming in when one speaker is off
+- Saving a group keeps the name you typed, and saves it only once
+
 ### Updated: v0.24.10 - Dec 23, 2026
 
 - Rooms in a paused group no longer show the "playing" dot

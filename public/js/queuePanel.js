@@ -368,8 +368,10 @@ const QueuePanel = (() => {
     // The song that's playing is somewhere else: start a little before it.
     const cur = next.error ? 0 : next.currentTrackNo;
     const browsing = Date.now() - lastTouchAt < 20000;
-    if (cur > 0 && (cur <= next.start || cur > next.next) && !browsing) {
-      const around = await fetchRange(where, Math.max(0, cur - 21), cur);
+    // Another, shorter queue: it ends before the rows that were on screen.
+    const pastEnd = !next.error && next.items.length === 0 && next.total > 0;
+    if (pastEnd || (cur > 0 && (cur <= next.start || cur > next.next) && !browsing)) {
+      const around = await fetchRange(where, Math.max(0, cur - 21), Math.max(1, cur));
       if (seq !== refreshSeq) return;
       if (!around.error) next = around;
     }
@@ -471,11 +473,25 @@ const QueuePanel = (() => {
   }
 
   // Debounced external refresh -- queue events can arrive in bursts
-  // (one per track during an album add).
+  // (one per track during an album add). A long playlist keeps them coming
+  // for minutes, so not later than a few seconds after the first one.
+  const REFRESH_AT_LATEST_MS = 4000;
+  let refreshBy = 0;
+  let refreshingSince = 0;
   function scheduleRefresh() {
     if (!isOpen()) return;
+    const now = Date.now();
+    if (!refreshBy) refreshBy = now + REFRESH_AT_LATEST_MS;
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, 400);
+    refreshTimer = setTimeout(scheduledRefresh, Math.max(0, Math.min(400, refreshBy - now)));
+  }
+  async function scheduledRefresh() {
+    refreshBy = 0;
+    // Starting over every time would never finish on a slow speaker.
+    if (Date.now() - refreshingSince < 10000) { scheduleRefresh(); return; }
+    const since = Date.now();
+    refreshingSince = since;
+    try { await refresh(); } finally { if (refreshingSince === since) refreshingSince = 0; }
   }
 
   // Only for the room on screen, or the one leading its group: every other

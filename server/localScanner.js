@@ -224,11 +224,12 @@ const STARTUP_SCAN_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 // A file whose tags can't be read in this time is skipped as unreadable; one
 // damaged file used to be able to keep a scan going for ever.
 const PARSE_TIMEOUT_MS = 60 * 1000;
+const TOO_SLOW = 'took too long to read';
 function parseFile(mm, abs, options) {
   let timer;
   return Promise.race([
     mm.parseFile(abs, options),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('took too long to read')), PARSE_TIMEOUT_MS); })
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(TOO_SLOW)), PARSE_TIMEOUT_MS); })
   ]).finally(() => clearTimeout(timer));
 }
 
@@ -427,7 +428,7 @@ function init(options) {
       `),
       artRowsAfter: db.prepare('SELECT path, art, embedded_art FROM tracks WHERE path > ? ORDER BY path LIMIT 2000'),
       setArt: db.prepare('UPDATE tracks SET art = ? WHERE path = ?'),
-      getIncompatibleRow: db.prepare('SELECT mtime_ms, size FROM incompatible WHERE path = ?'),
+      getIncompatibleRow: db.prepare('SELECT mtime_ms, size, reason FROM incompatible WHERE path = ?'),
       touchIncompatible: db.prepare('UPDATE incompatible SET generation = ? WHERE path = ?'),
       upsertIncompatible: db.prepare(`
         INSERT INTO incompatible (path, reason, generation, mtime_ms, size) VALUES (?, ?, ?, ?, ?)
@@ -441,6 +442,7 @@ function init(options) {
       deleteMeta: db.prepare('DELETE FROM meta WHERE key = ?'),
       staleTracks: db.prepare('SELECT path, title, artist, album, duration_s, added_ms FROM tracks WHERE generation <> ?'),
       trackDetails: db.prepare('SELECT path, title, artist, album, duration_s FROM tracks WHERE path = ?'),
+      addedSince: db.prepare('SELECT path FROM tracks WHERE added_ms >= ? AND generation = ?').pluck(),
       setAdded: db.prepare('UPDATE tracks SET added_ms = ? WHERE path = ?'),
       deleteStaleTracks: db.prepare('DELETE FROM tracks WHERE generation <> ?'),
       deleteStaleIncompatible: db.prepare('DELETE FROM incompatible WHERE generation <> ?'),
@@ -650,6 +652,7 @@ function firstOrJoin(value) {
 }
 
 let newPaths = []; // songs this scan added
+let firstUnfinishedScan = 0; // set when the scans before this one were cut short
 let firstScan = false;
 async function processFile(rel, generation, mm) {
   const abs = path.join(path.resolve(localLibrary.MUSIC_DIR), rel);
@@ -668,9 +671,12 @@ async function processFile(rel, generation, mm) {
   // Known-incompatible files skip the same way -- their verdict can't
   // change unless the file does, and without this every rescan
   // (including every startup scan) would re-parse the entire reject
-  // list just to reject it again.
+  // list just to reject it again. Files that could not be READ are tried
+  // again every time: a disk or share problem passes. The slow ones, a
+  // minute each, only once more.
   const knownBad = stmts.getIncompatibleRow.get(rel);
-  if (knownBad && knownBad.mtime_ms === Math.round(stat.mtimeMs) && knownBad.size === stat.size) {
+  const wasSlow = !!knownBad && knownBad.reason.includes(TOO_SLOW);
+  if (knownBad && (wasSlow || !knownBad.reason.startsWith('unreadable')) && knownBad.mtime_ms === Math.round(stat.mtimeMs) && knownBad.size === stat.size) {
     scanState.skippedUnchanged += 1;
     pendingOps.push({ kind: 'touchIncompatible', path: rel });
     return;
@@ -682,6 +688,14 @@ async function processFile(rel, generation, mm) {
     meta = await parseFile(mm, abs, { duration: true });
     verdict = evaluateCompatibility(ext, meta.format);
   } catch (err) {
+    // The disk or the share, not the file (Node's own ERR_... codes are what
+    // a damaged one gives): what is known of the song stays, and the next
+    // scan looks again.
+    if (existing && /^E(?!RR_)/.test(err.code || '')) {
+      debugLog.warn('scanner', `could not read "${rel}" (${err.message}); keeping what was known about it`);
+      pendingOps.push({ kind: 'touch', path: rel });
+      return;
+    }
     verdict = { ok: false, unreadable: true, reason: `unreadable (${err.message})` };
   }
   // Anything Sonos refuses but ffmpeg can read becomes a normal track
@@ -693,10 +707,12 @@ async function processFile(rel, generation, mm) {
   }
   if (!verdict.ok && !transcode) {
     scanState.incompatible += 1;
+    const again = verdict.unreadable && verdict.reason.includes(TOO_SLOW) && !wasSlow;
     pendingOps.push({
       kind: 'incompatible', path: rel, reason: verdict.reason,
-      mtime_ms: Math.round(stat.mtimeMs), size: stat.size
+      mtime_ms: again ? null : Math.round(stat.mtimeMs), size: stat.size
     });
+    if (again && existing) pendingOps.push({ kind: 'touch', path: rel }); // stays playable until the second try
     return;
   }
   const common = (meta && meta.common) || {};
@@ -893,6 +909,8 @@ function guardAgainstVanishedMusic(generation, rowsBefore) {
 // newly added. Only when there is no doubt: the same folder and name with
 // another ending, or the same title, artist, album and length -- one of each.
 function followMovedFiles(generation) {
+  // Songs a scan that didn't finish had already added are new here too.
+  if (firstUnfinishedScan) newPaths = [...new Set(newPaths.concat(stmts.addedSince.all(firstUnfinishedScan, generation)))];
   if (newPaths.length === 0) return;
   const stale = stmts.staleTracks.all(generation);
   if (stale.length === 0) return;
@@ -983,7 +1001,9 @@ async function runScan() {
   newPaths = [];
   coversWritten.clear();
   firstScan = tracksBefore === 0;
-  stmts.setMeta.run('scanUnfinished', '1');
+  const unfinished = stmts.getMeta.get('scanUnfinished');
+  firstUnfinishedScan = unfinished && Number(unfinished.value) > 1 ? Number(unfinished.value) : 0; // '1': by an older version
+  stmts.setMeta.run('scanUnfinished', String(firstUnfinishedScan || generation));
 
   // Fresh look at folder images every scan (see clearFolderArtCache).
   localLibrary.clearFolderArtCache();

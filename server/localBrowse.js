@@ -177,14 +177,15 @@ function pageFolded(list, mapItem, start, limit) {
   return page(list.slice(start, start + limit).map(mapItem), list.length, start);
 }
 
-// Containers whose natural browse yields ALBUMS (no uris): translated
-// to their all-tracks twins by queue/playlist adds so "queue this
-// artist/genre" queues actual music.
+// Containers whose natural browse yields albums or subfolders (no uris):
+// translated to their all-tracks twins by queue/playlist adds so "queue this
+// artist/genre/folder" queues actual music.
 function flattenContainerId(containerId) {
   const parsed = typeof containerId === 'string' && containerId.startsWith('L:') ? parseId(containerId) : null;
   if (parsed && parsed.args) {
     if (parsed.cat === 'ARTIST') return `L:ARTISTTRACKS${SEP}${parsed.args[0]}`;
     if (parsed.cat === 'GENRE') return `L:GENRETRACKS${SEP}${parsed.args[0]}`;
+    if (parsed.cat === 'FOLDER') return `L:FOLDERTRACKS${SEP}${parsed.args[0]}`;
   }
   return containerId;
 }
@@ -208,7 +209,7 @@ function selectionFor(containerId) {
       return { where: splitMatch('genre'), params: splitMatchParams('genre', a), order: `artist COLLATE NOCASE, album COLLATE NOCASE, ${ALBUM_ORDER}` };
     case 'COMPOSER':
       return { where: splitMatch('composer'), params: splitMatchParams('composer', a), order: `album COLLATE NOCASE, ${ALBUM_ORDER}` };
-    case 'FOLDER':
+    case 'FOLDERTRACKS':
       return { where: UNDER_FOLDER, params: [a, a], order: 'path' };
     case 'TRACKS':
       // The letter comes from the request: one of ours or nothing, and never
@@ -503,7 +504,7 @@ function plexPlaylistTracks(id, start, limit) {
 const CATEGORY_TOKENS = [
   'LOCALPLAYLISTS', 'LOCALPLAYLIST',
   'PLEXPLAYLISTS', 'PLEXPLAYLIST',
-  'ARTISTTRACKS', 'GENRETRACKS', 'RECENT', 'ALL',
+  'ARTISTTRACKS', 'GENRETRACKS', 'FOLDERTRACKS', 'RECENT', 'ALL',
   'ARTISTS', 'ALBUMS', 'TRACKS', 'GENRES', 'COMPOSERS', 'FOLDERS',
   'ARTIST', 'ALBUM', 'TRACK', 'GENRE', 'COMPOSER', 'FOLDER'
 ];
@@ -580,6 +581,7 @@ async function browsePage(containerId, start = 0, limit = PAGE_LIMIT) {
       }
       case 'ARTISTTRACKS':
       case 'GENRETRACKS':
+      case 'FOLDERTRACKS':
       case 'COMPOSER':
       case 'ALBUM':
         return listSelection(containerId, safeStart, safeLimit);

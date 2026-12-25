@@ -127,21 +127,28 @@ function cacheKey(absIn, target) {
     .digest('hex');
 }
 
-const inFlight = new Map(); // key -> Promise<cachedPath>
+const inFlight = new Map(); // key -> { promise: Promise<cachedPath>, job }
 let running = 0;
 const waiting = []; // { run, high } -- speaker requests jump ahead of prewarm
 
 function schedule(run, high) {
-  return new Promise((resolve, reject) => {
-    const job = { run: () => run().then(resolve, reject), high };
-    if (high) {
-      const firstLow = waiting.findIndex((w) => !w.high);
-      if (firstLow === -1) waiting.push(job); else waiting.splice(firstLow, 0, job);
-    } else {
-      waiting.push(job);
-    }
-    pump();
-  });
+  const job = { high, run: null };
+  const promise = new Promise((resolve, reject) => { job.run = () => run().then(resolve, reject); });
+  enqueue(job);
+  pump();
+  return { promise, job };
+}
+function enqueue(job) {
+  const firstLow = job.high ? waiting.findIndex((w) => !w.high) : -1;
+  if (firstLow === -1) waiting.push(job); else waiting.splice(firstLow, 0, job);
+}
+// A speaker now waits for a song that was only being prepared.
+function hurry(job) {
+  const at = waiting.indexOf(job);
+  if (job.high || at < 0) return;
+  waiting.splice(at, 1);
+  job.high = true;
+  enqueue(job);
 }
 
 function pump() {
@@ -191,12 +198,17 @@ async function getConverted(absIn, target, label, high) {
     fs.utimes(out, now, now, () => {});
     return out;
   }
-  if (inFlight.has(key)) return inFlight.get(key);
+  const started = inFlight.get(key);
+  if (started) {
+    if (high) hurry(started.job);
+    return started.promise;
+  }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
-  const p = schedule(() => convert(absIn, out, target, label), high)
+  const { promise, job } = schedule(() => convert(absIn, out, target, label), high);
+  const p = promise
     .then((result) => { evictSoon(); return result; })
     .finally(() => inFlight.delete(key));
-  inFlight.set(key, p);
+  inFlight.set(key, { promise: p, job });
   return p;
 }
 

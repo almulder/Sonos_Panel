@@ -125,6 +125,12 @@ const VolumeRail = (() => {
       value = Math.max(0, Math.min(100, n));
       render();
     },
+    // Nothing known yet: shows "--" and can't be moved.
+    clear() {
+      if (drag) return;
+      value = null;
+      render();
+    },
     setMuted(m) {
       if (drag) return;
       muted = !!m;

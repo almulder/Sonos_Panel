@@ -1115,7 +1115,12 @@ const SonosView = (() => {
     status.textContent = '';
     saveBtn.onclick = null;
     deleteBtn.onclick = null;
+    saveBtn.disabled = false;
     const isEdit = !!existingGroup;
+    // Before the rooms are checked: the name can be typed meanwhile.
+    let nameEditedByUser = isEdit; // don't clobber an existing custom name
+    nameInput.value = existingGroup ? existingGroup.name : '';
+    nameInput.oninput = () => { nameEditedByUser = true; };
     title.textContent = isEdit ? 'Edit Group' : 'Save a Group';
     saveBtn.textContent = isEdit ? 'Save Changes' : 'Save Group';
     deleteBtn.style.display = isEdit ? '' : 'none';
@@ -1134,10 +1139,6 @@ const SonosView = (() => {
     }
 
     if (seq !== groupModalSeq) return;
-
-    let nameEditedByUser = isEdit; // don't clobber an existing custom name
-    nameInput.value = existingGroup ? existingGroup.name : '';
-    nameInput.oninput = () => { nameEditedByUser = true; };
 
     function selectedRooms() {
       return [...checklist.querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value);
@@ -1197,12 +1198,14 @@ const SonosView = (() => {
         return;
       }
       status.textContent = 'Saving\u2026';
+      saveBtn.disabled = true; // a second tap would save it twice
       const body = { name: nameInput.value, rooms: selected };
       const result = isEdit
         ? await send(`/api/sonos/saved-groups/${encodeURIComponent(existingGroup.id)}`, body, 'PUT')
         : await send('/api/sonos/saved-groups', body);
       if (seq !== groupModalSeq) return;
       if (result.error) {
+        saveBtn.disabled = false;
         status.textContent = "Couldn't save the group. Try again.";
         return;
       }
@@ -1751,11 +1754,25 @@ const SonosView = (() => {
   }
   const railBusy = () => Date.now() < railHeldUntil || window.VolumeRail.isDragging();
 
+  let railRoom = null; // whose level the rail shows
+  let railGroup = '';
   async function syncVolumeRailToFocusedRoom() {
-    if (!focusedRoom || !window.VolumeRail || railBusy()) return;
+    if (!focusedRoom || !window.VolumeRail) return;
+    if (railRoom !== focusedRoom) railHeldUntil = 0; // held for the room before
+    if (railBusy()) return;
     const room = focusedRoom;
     const live = rooms.find((x) => x.name === room);
     const members = getMembersOf(room);
+    // Another room or group: never leave the old level up while the new one is
+    // being asked for, or a touch sends that. A group's is about the average.
+    const group = members.map((x) => x.name).sort().join('|');
+    if (railRoom !== room || railGroup !== group) {
+      railRoom = room;
+      railGroup = group;
+      const levels = live ? [live, ...members].map((x) => Number(x.volume)).filter(Number.isFinite) : [];
+      if (levels.length > 0) window.VolumeRail.setValue(levels.reduce((a, b) => a + b, 0) / levels.length);
+      else window.VolumeRail.clear();
+    }
     if (live) window.VolumeRail.setMuted([live, ...members].every((x) => x.muted));
     if (members.length === 0) {
       if (live) window.VolumeRail.setValue(live.volume);
@@ -2845,7 +2862,7 @@ const SonosView = (() => {
         // Shuffle: the server shuffles the list, starts on its first
         // song and turns shuffle on (v0.24.5).
         await startPlay(li, 'play-playlist-track', { ...list, uri: first.uri, index: positionOf(state, first), shuffle: withShuffle }, state.title, true);
-      } else if (withShuffle && String(state.containerId).startsWith('L:')) {
+      } else if (withShuffle && /^(L|A):/.test(state.containerId)) {
         // An artist or genre: the server picks its songs at random.
         await startPlay(li, 'play-playlist-track', { ...list, shuffle: true }, state.title, true);
       } else if (await startPlay(li, 'queue/add', { containerId: state.containerId, mode: 'now' }, state.title, true) && withShuffle) {
