@@ -3,6 +3,13 @@
 The plain-words list of what each release added or fixed. Newest first. Everything the panel can do today is in
 [FEATURES.md](FEATURES.md).
 
+## 0.24.14 · Dec 28, 2026
+
+- **Play buttons show on older tablets:** previous, play/pause, next and
+  full screen are now drawn icons instead of text symbols, which older
+  Android tablets (Android 5, Chrome 95) had no font for and showed blank.
+  Also fixed in the phone's mini player
+
 ## 0.24.13 · Dec 25, 2026
 Everything found in a full recheck of the code and the screens.
 

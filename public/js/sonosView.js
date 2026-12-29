@@ -1466,7 +1466,10 @@ const SonosView = (() => {
 
   function setPlayButton(playing) {
     currentlyPlaying = playing;
-    playPauseBtn.textContent = playing ? '⏸' : '▶';
+    // Drawn icons, not the ⏸/▶ text symbols: older Android fonts
+    // (Chrome 95 on Android 5) have no glyph for them and show nothing.
+    playPauseBtn.innerHTML = '<svg class="ticon" viewBox="0 0 24 24" aria-hidden="true"><path d="' +
+      (playing ? 'M6 5h4v14H6zM14 5h4v14h-4z' : 'M8 5v14l11-7z') + '"/></svg>';
   }
 
   // Newest now-playing shown so far (server's asOf = when its lookup

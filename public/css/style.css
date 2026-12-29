@@ -270,6 +270,10 @@ button {
   justify-content: center;
 }
 
+/* Drawn transport icons (index.html, setPlayButton): sized by the
+   button's font-size so the existing size rules still apply. */
+.ticon { width: 1em; height: 1em; fill: currentColor; display: block; pointer-events: none; }
+
 .transport__btn--main {
   width: 68px;
   height: 68px;
@@ -756,6 +760,9 @@ button {
 }
 
 .nowplaying__fullscreen-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   position: absolute;
   top: 10px;
   right: 10px;
@@ -2678,6 +2685,9 @@ html.phone .miniplayer {
 .miniplayer__title { font-size: 15px; font-weight: 600; }
 .miniplayer__artist { font-size: 13px; color: var(--text-dim); }
 .miniplayer__play {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: 46px;
   height: 46px;
   flex-shrink: 0;

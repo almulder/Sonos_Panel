@@ -93,7 +93,7 @@ const PhoneLayout = (() => {
       const artist = src.artist.textContent.trim();
       el.artist.textContent = artist;
       el.artist.style.display = artist ? '' : 'none';
-      el.play.textContent = src.play.textContent;
+      if (el.play.innerHTML !== src.play.innerHTML) el.play.innerHTML = src.play.innerHTML;
     }
 
     const watch = new MutationObserver(sync);

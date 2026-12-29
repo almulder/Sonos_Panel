@@ -2,14 +2,14 @@
 
 [Back to the README](README.md) · [What's new](CHANGELOG.md)
 
-Everything Sonos Panel can do as of version 0.24.13 (December 25, 2026).
+Everything Sonos Panel can do as of version 0.24.14 (December 28, 2026).
 
 Sonos Panel is a touchscreen web app for running a whole-house Sonos system from wall tablets and phones. It runs as one container on your own server (or straight on a Windows PC), talks to the speakers directly on your network with no cloud, and streams your own music files to them. This is the full list of what is in it today.
 
 ## At a glance
 
 - **Runs at home** - One Docker container (Unraid template included), or Node.js on an always-on Windows PC. No cloud, no account.
-- **Wall panels and phones** - A touch layout for tablets, a portrait layout for phones, and installs as a full-screen app.
+- **Wall panels and phones** - A touch layout for tablets, a portrait layout for phones, and installs as a full-screen app. Works on older tablets too, back to Android 5 with Chrome 95.
 - **Every room, live** - All rooms with volume, play state and grouping, updated the moment anything changes, from any app.
 - **Groups like the official app** - Group Rooms dialog, Party Mode and saved group presets.
 - **Full playback and queue control** - Shuffle, repeat, crossfade, sleep timer, EQ, and a queue you can reorder, trim and save.
