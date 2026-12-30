@@ -93,8 +93,8 @@ The short version:
 Every release is in the [changelog](CHANGELOG.md), newest first, in plain words. From now on, whenever a new version
 ships, both the [changelog](CHANGELOG.md) and the [feature list](FEATURES.md) are updated with it.
 
-Latest: **0.24.14** (Dec 28, 2026): the play, previous, next and full-screen buttons now show on older Android
-tablets (Android 5, Chrome 95).
+Latest: **0.24.15** (Dec 30, 2026): play/pause always shows what the speaker is doing, also after a pause or play
+from Hubitat or another app.
 
 ## Quick start (Docker)
 

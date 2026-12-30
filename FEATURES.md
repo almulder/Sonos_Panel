@@ -2,7 +2,7 @@
 
 [Back to the README](README.md) · [What's new](CHANGELOG.md)
 
-Everything Sonos Panel can do as of version 0.24.14 (December 28, 2026).
+Everything Sonos Panel can do as of version 0.24.15 (December 30, 2026).
 
 Sonos Panel is a touchscreen web app for running a whole-house Sonos system from wall tablets and phones. It runs as one container on your own server (or straight on a Windows PC), talks to the speakers directly on your network with no cloud, and streams your own music files to them. This is the full list of what is in it today.
 
@@ -52,7 +52,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 
 ## Playing and volume
 
-- **Play controls** - Play/pause, next and previous; the button flips at once on tap. Tap or drag the progress bar to jump in a song.
+- **Play controls** - Play/pause, next and previous; the button flips at once on tap and always shows what the speaker is doing, also after a pause or play from another app. Tap or drag the progress bar to jump in a song.
 - **Shuffle, repeat and crossfade** - Repeat off, all or one.
 - **Volume** - Per room, or a group master that keeps each room's share. Drag anywhere on a bar, or tap to go 5 up or down; scrolling past a room doesn't change it.
 - **No sudden loud volume** - Switching to a grouped room shows that group's level at once.

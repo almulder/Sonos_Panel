@@ -3,6 +3,14 @@
 The plain-words list of what each release added or fixed. Newest first. Everything the panel can do today is in
 [FEATURES.md](FEATURES.md).
 
+## 0.24.15 · Dec 30, 2026
+
+- **Play state always matches the speaker:** the panel now asks the
+  speaker whether it's playing each time it shows a room, instead of
+  waiting for the speaker's own update. A pause or play from Hubitat or
+  another app could show the old state for up to 15 seconds when that
+  update came late or never came
+
 ## 0.24.14 · Dec 28, 2026
 
 - **Play buttons show on older tablets:** previous, play/pause, next and

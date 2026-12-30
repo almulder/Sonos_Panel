@@ -2415,7 +2415,13 @@ async function getNowPlaying(roomName) {
     let readFailed = false; // a failed read below falls back to a default, which proves nothing
     if (ev) {
       const seqBefore = ev.seq;
-      const evTrack = await device.currentTrack();
+      const askedAt = Date.now();
+      // The play state is asked live alongside, not taken from the events:
+      // a pause or play sent from elsewhere (Hubitat, the phone app) whose
+      // event came late or never left the event state on the old value
+      // until the 15 s poll caught it (seen 3 times in 3 minutes on
+      // 2026-12-30). Both calls go out together, so no added wait.
+      const [evTrack, livePlayState] = await Promise.all([device.currentTrack(), liveTransportState(device, roomName)]);
       if (ev.seq !== seqBefore) {
         // An event landed while GetPositionInfo was out: the two may
         // describe different moments. Not evidence of anything -- just
@@ -2430,9 +2436,17 @@ async function getNowPlaying(roomName) {
         if (eventsQuiet()) ensureSubscribed(device, roomName, 'track URI differs from event state');
         ev = null;
       } else {
+        const evPlayState = Helpers.TranslateState(ev.fields.TransportState);
+        const liveSettled = livePlayState === 'playing' || livePlayState === 'paused' || livePlayState === 'stopped';
+        // Same rule as readDeviceLive: a settled live state that differs,
+        // with no play state announced since we asked, means the event
+        // was missed -- set the event state aside for other readers too.
+        if (liveSettled && livePlayState !== evPlayState && (ev.transportStateAt || 0) <= askedAt) {
+          markEventTransportStale(device, roomName, 'live play state differs (now-playing lookup)', 'TransportState');
+        }
         inputs = [
           evTrack,
-          Helpers.TranslateState(ev.fields.TransportState),
+          livePlayState || evPlayState,
           ev.fields.CurrentPlayMode,
           ev.fields.CurrentCrossfadeMode === '1',
           await sleepTimerFromEvents(device, ev, roomName)
