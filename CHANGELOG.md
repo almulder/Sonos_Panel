@@ -3,6 +3,20 @@
 The plain-words list of what each release added or fixed. Newest first. Everything the panel can do today is in
 [FEATURES.md](FEATURES.md).
 
+## 0.25.0 · Dec 30, 2026
+
+- **A record player for Full Screen and the screensaver:** a turning record
+  with the album cover as its label and the needle on the grooves while it
+  plays; it coasts to a stop on pause. The blurred cover fills the screen
+  behind it, with the clock and date in the corner. Made to stay smooth on
+  older wall tablets
+- **Tap the record for the big cover,** and again for the record. Each
+  screen remembers which one you picked
+- **Full Screen** keeps its title, progress bar and buttons beside the
+  record. **The screensaver** shows the room, song, artist and album, and
+  still shows the rings when nothing plays. A tap wakes it as before
+- The record player's design comes from Skypane's music screensaver
+
 ## 0.24.15 · Dec 30, 2026
 
 - **Play state always matches the speaker:** the panel now asks the

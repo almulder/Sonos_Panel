@@ -2,7 +2,7 @@
 
 [Back to the README](README.md) · [What's new](CHANGELOG.md)
 
-Everything Sonos Panel can do as of version 0.24.15 (December 30, 2026).
+Everything Sonos Panel can do as of version 0.25.0 (December 30, 2026).
 
 Sonos Panel is a touchscreen web app for running a whole-house Sonos system from wall tablets and phones. It runs as one container on your own server (or straight on a Windows PC), talks to the speakers directly on your network with no cloud, and streams your own music files to them. This is the full list of what is in it today.
 
@@ -18,7 +18,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **Files Sonos can't play still play** - Hi-res, DSD, Opus, APE and WavPack are converted on the fly.
 - **Playlists with no limit** - Local Playlists stored on the panel, plus your Plex playlists and the Sonos playlists on the speakers.
 - **S1 or S2** - Works with either Sonos generation, one per container.
-- **Extras** - Passcode lock, screensaver with album art glow, and up to 3 extra tabs for other dashboards.
+- **Extras** - Passcode lock, a record player for Full Screen and the screensaver, and up to 3 extra tabs for other dashboards.
 
 ## Install and updates
 
@@ -58,6 +58,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **No sudden loud volume** - Switching to a grouped room shows that group's level at once.
 - **EQ** - Bass, treble and loudness per speaker.
 - **Sleep timer** - Per room.
+- **Full Screen record player** - The Full Screen button shows a turning record with the cover as its label, the blurred cover behind it, the clock and date, and the title, progress bar and buttons beside it. Tap the record for the big cover and again for the record; each screen remembers the pick. Tap anywhere else to go back.
 - **Now playing** - Cover, song, artist and the exact source, such as `Pandora - Juicy M Radio - Albert's Favorites`.
 - **Up Next** - The next song under the progress bar for queues and playlists (S2 systems).
 - **Artwork fallback** - The song's cover, then the station's art, then the service's icon.
@@ -134,7 +135,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 ## Panel extras
 
 - **Passcode lock** - An optional 4-digit code (`PASSCODE`) for structural changes: playlists, account names and groups. Playback, volume and the queue stay open for guests. Re-locks after 60 seconds; waits a minute after 5 wrong codes.
-- **Screensaver** - After `SCREENSAVER_TIMEOUT_SECONDS` (10 minutes, 0 for never; an hour with an extra tab open): a drifting now-playing display with album art, or color-cycling rings when idle. The touch that wakes it doesn't press what's under it.
+- **Screensaver** - After `SCREENSAVER_TIMEOUT_SECONDS` (10 minutes, 0 for never; an hour with an extra tab open): the record player with the room, song, artist and album, the clock and the blurred cover behind it, or color-cycling rings when nothing plays. The touch that wakes it doesn't press what's under it.
 - **Extra tabs** - Up to 3 tabs beside Sonos, each embedding another page on your network (Home Assistant, Hubitat, cameras), with their own title, icon and color.
 - **Pull down to refresh** - Drag down from the top edge to reload, with no browser bars needed.
 - **Theme color** - `THEME_COLOR` sets the highlight color; on Unraid it's the Theme Color field.

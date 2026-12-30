@@ -9,8 +9,9 @@
 // it.
 //
 // Content modes:
-//   - "bounce": something's actually playing -- DVD-logo-style
-//     bouncing album art/title/artist.
+//   - "record": something's actually playing -- the record player
+//     (recordView.js) with the room, title, artist and the clock; the
+//     blurred cover behind it. A tap wakes the screen, as anywhere.
 //   - "rings": nothing playing -- a calmer ambient rings animation,
 //     recolored via Theme.applyScreensaverCycle() to match whichever
 //     tab was active when the screensaver kicked in (see activate()).
@@ -26,98 +27,61 @@ const Screensaver = (() => {
   const EXTRA_TAB_MS = 60 * 60 * 1000;
 
   const overlay = document.getElementById('screensaverOverlay');
-  const bounceEl = document.getElementById('screensaverBounce');
-  const artEl = document.getElementById('screensaverArt');
+  const recordEl = document.getElementById('screensaverRecord');
+  const roomEl = document.getElementById('screensaverRoom');
   const titleEl = document.getElementById('screensaverTitle');
   const artistEl = document.getElementById('screensaverArtist');
+  const clockEl = document.getElementById('screensaverClock');
+  const saverRecord = RecordView.create();
+  recordEl.insertBefore(saverRecord.root, recordEl.firstChild);
+  overlay.insertBefore(saverRecord.bg, overlay.firstChild);
   const ringsLabelEl = document.getElementById('screensaverRingsLabel');
 
   let inactivityTimer = null;
   let active = false;
   let enabled = false; // stays off on phones, which turn their own screen off
-  let rafId = null;
   let contentInterval = null;
 
-  // Bounce physics state (position + velocity, in px/frame).
-  let x = 40;
-  let y = 40;
-  let vx = 1.3;
-  let vy = 1.05;
-
-  // Figures out what should currently be shown: bouncing album
-  // art/title/artist if something's playing, or the calm rings
-  // animation if nothing is.
+  // Figures out what should currently be shown: the record player if
+  // something's playing, or the calm rings animation if nothing is.
   function computeDesiredContent() {
     const snap = SonosView.getNowPlayingSnapshot();
     if (snap.playing && snap.title) {
-      return { mode: 'bounce', title: snap.title, artist: snap.artist, art: snap.albumArtUrl };
+      const room = document.getElementById('sonosGroupLabel');
+      return {
+        mode: 'record',
+        room: room ? room.textContent : (snap.roomName || ''),
+        title: snap.title,
+        artist: [snap.artist, snap.album].filter(Boolean).join(' \u00b7 '),
+        art: snap.albumArtUrl
+      };
     }
     return { mode: 'rings', label: '' };
+  }
+
+  function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text;
   }
 
   function applyContent() {
     const content = computeDesiredContent();
 
-    if (content.mode === 'bounce') {
-      overlay.classList.add('is-bouncing');
+    if (content.mode === 'record') {
+      overlay.classList.add('is-record');
       overlay.classList.remove('is-rings');
-      titleEl.textContent = content.title || '';
-      artistEl.textContent = content.artist || '';
-      startBounce();
-      if (content.art) {
-        // Quoted on purpose: album folders like "The Wall (1979)" put
-        // unescaped parentheses in the art URL, and an unquoted CSS
-        // url(...) terminates at the first ')' -- which rendered every
-        // parenthesized album's screensaver art as an empty grey square.
-        artEl.style.backgroundImage = `url("${content.art}")`;
-        artEl.style.display = '';
-      } else {
-        artEl.style.backgroundImage = '';
-        artEl.style.display = 'none';
-      }
+      setText(roomEl, content.room || '');
+      setText(titleEl, content.title || '');
+      setText(artistEl, content.artist || '');
+      saverRecord.set(content.art || null, true);
+      const c = RecordView.clockText();
+      const html = `${c.time}<span>${c.date}</span>`;
+      if (clockEl.innerHTML !== html) clockEl.innerHTML = html;
     } else {
-      stopBounce();
+      saverRecord.set(saverRecord.url, false);
       overlay.classList.add('is-rings');
-      overlay.classList.remove('is-bouncing');
+      overlay.classList.remove('is-record');
       ringsLabelEl.textContent = content.label || '';
     }
-  }
-
-  // Only while there is a cover to move; the rings are plain CSS.
-  function startBounce() {
-    if (!rafId) rafId = requestAnimationFrame(bounceTick);
-  }
-  function stopBounce() {
-    if (rafId) cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-
-  function bounceTick() {
-    rafId = null;
-    if (!active) return;
-
-    const rect = bounceEl.getBoundingClientRect();
-    const maxX = Math.max(0, window.innerWidth - rect.width);
-    const maxY = Math.max(0, window.innerHeight - rect.height);
-
-    x += vx;
-    y += vy;
-
-    if (x <= 0 || x >= maxX) {
-      vx = -vx;
-      x = Math.max(0, Math.min(x, maxX));
-    }
-    if (y <= 0 || y >= maxY) {
-      vy = -vy;
-      y = Math.max(0, Math.min(y, maxY));
-    }
-
-    // A transform, not left/top: it moves the already-painted block (art
-    // glow included) on the GPU instead of re-laying-out every frame.
-    // Whole pixels: fractional ones can make the text shimmer on the tablet.
-    bounceEl.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-
-    rafId = requestAnimationFrame(bounceTick);
   }
 
   // Whatever was left open would be the first thing to see, and to press by
@@ -156,25 +120,21 @@ const Screensaver = (() => {
     }
 
     overlay.classList.add('is-active');
-
-    const startMaxX = Math.max(0, window.innerWidth - 320);
-    const startMaxY = Math.max(0, window.innerHeight - 200);
-    x = Math.random() * startMaxX;
-    y = Math.random() * startMaxY;
-    // Placed now, so the first frame isn't drawn at the last session's spot.
-    bounceEl.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    // The page underneath is covered: its full-screen record stops turning.
+    document.documentElement.classList.add('saver-on');
 
     applyContent();
     // Keeps track/artist current while showing, and lets it switch
-    // between bounce/rings if playback starts or stops mid-screensaver.
+    // between record/rings if playback starts or stops mid-screensaver.
     contentInterval = setInterval(applyContent, CONTENT_REFRESH_MS);
   }
 
   function deactivate() {
     if (!active) return;
     active = false;
-    overlay.classList.remove('is-active', 'is-bouncing', 'is-rings');
-    stopBounce();
+    overlay.classList.remove('is-active', 'is-record', 'is-rings');
+    document.documentElement.classList.remove('saver-on');
+    saverRecord.set(saverRecord.url, false);
     if (contentInterval) clearInterval(contentInterval);
   }
 

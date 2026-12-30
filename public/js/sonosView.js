@@ -3340,7 +3340,10 @@ const SonosView = (() => {
         title: lastNowPlayingTrack ? lastNowPlayingTrack.title : '',
         artist: lastNowPlayingTrack ? lastNowPlayingTrack.artist : '',
         albumArtUrl: lastNowPlayingTrack ? lastNowPlayingTrack.albumArtUrl : null,
+        album: lastNowPlayingTrack ? lastNowPlayingTrack.album : '',
         playing: !!(lastNowPlayingTrack && lastNowPlayingTrack.playing),
+        // What the play button shows: flips at once on a tap, before the speaker answers.
+        shownPlaying: !!currentlyPlaying,
         roomName: focusedRoom
       };
     },

@@ -83,8 +83,8 @@ The short version:
 - **Pull down to refresh**: drag down from the top edge of the screen
   to reload the panel -- no browser chrome needed on kiosk tablets
 - Album art, track/artist, and source info while playing; ambient
-  screensaver (bouncing now-playing, or color-cycling rings when
-  idle)
+  screensaver (a turning record with the cover as its label, or
+  color-cycling rings when idle)
 - Up to 3 extra tabs alongside Sonos, each embedding another local
   dashboard (Hubitat, Home Assistant, anything on your LAN)
 
@@ -93,8 +93,8 @@ The short version:
 Every release is in the [changelog](CHANGELOG.md), newest first, in plain words. From now on, whenever a new version
 ships, both the [changelog](CHANGELOG.md) and the [feature list](FEATURES.md) are updated with it.
 
-Latest: **0.24.15** (Dec 30, 2026): play/pause always shows what the speaker is doing, also after a pause or play
-from Hubitat or another app.
+Latest: **0.25.0** (Dec 30, 2026): a record player for Full Screen and the screensaver, with the cover as its
+label and the blurred cover behind it.
 
 ## Quick start (Docker)
 
@@ -393,8 +393,11 @@ it isn't protection against someone on your network who means harm.
 
 `SCREENSAVER_TIMEOUT_SECONDS` sets how long the panel waits before
 going ambient (default 600 = 10 minutes). While music is playing it
-shows a slowly drifting now-playing display with album art; when idle
-it shows animated colour-cycling rings. Touching the screen anywhere
+shows a turning record with the album cover as its label, the blurred
+cover behind it, the song and the clock; when idle it shows animated
+colour-cycling rings. Full Screen shows the same record player with the
+play controls beside it, and a tap on the record switches to the big
+cover. Touching the screen anywhere
 brings the panel straight back.
 
 ### Extra tabs

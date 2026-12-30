@@ -15,13 +15,35 @@
   const sonosSonostop = document.getElementById('sonosSonostop');
   const appEl = document.querySelector('.app');
 
+  // The record player (recordView.js) takes the cover's place in full
+  // screen; the card's own title, progress bar and buttons stay beside it.
+  // Kept up to date only while full screen shows.
+  const stageRecord = RecordView.create({ tappable: true });
+  document.getElementById('sonosRecord').appendChild(stageRecord.root);
+  sonosSonostop.insertBefore(stageRecord.bg, sonosSonostop.firstChild);
+  const stageClockEl = document.getElementById('stageClock');
+  let stageTimer = null;
+  function updateStage() {
+    const snap = SonosView.getNowPlayingSnapshot();
+    stageRecord.set(snap.albumArtUrl || null, snap.shownPlaying);
+    const c = RecordView.clockText();
+    const html = `${c.time}<span>${c.date}</span>`;
+    if (stageClockEl.innerHTML !== html) stageClockEl.innerHTML = html;
+  }
+
   function enterFullscreen() {
     appEl.classList.add('is-fullscreen');
     sonosSonostop.classList.add('sonostop--stage');
+    updateStage();
+    clearInterval(stageTimer);
+    stageTimer = setInterval(updateStage, 500);
   }
   function exitFullscreen() {
     appEl.classList.remove('is-fullscreen');
     sonosSonostop.classList.remove('sonostop--stage');
+    clearInterval(stageTimer);
+    stageTimer = null;
+    // (hidden now: a record nobody sees doesn't turn)
   }
 
   sonosFullscreenBtn.addEventListener('click', (e) => {

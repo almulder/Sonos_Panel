@@ -42,10 +42,13 @@
   <div class="app">
 
     <div class="screensaver" id="screensaverOverlay" aria-hidden="true">
-      <div class="screensaver__bounce" id="screensaverBounce">
-        <div class="screensaver__art" id="screensaverArt"></div>
-        <p class="screensaver__title" id="screensaverTitle"></p>
-        <p class="screensaver__artist" id="screensaverArtist"></p>
+      <div class="screensaver__record" id="screensaverRecord">
+        <div class="ssrec__info">
+          <p class="ssrec__room" id="screensaverRoom"></p>
+          <h2 class="ssrec__title" id="screensaverTitle"></h2>
+          <p class="ssrec__artist" id="screensaverArtist"></p>
+        </div>
+        <div class="ssrec__clock" id="screensaverClock"></div>
       </div>
       <div class="screensaver__rings" id="screensaverRings">
         <svg viewBox="0 0 240 240" class="screensaver__ringsSvg" aria-hidden="true">
@@ -67,6 +70,7 @@
         <section class="view view--sonos is-active" id="view-sonos" aria-hidden="false">
           <div class="sonostop" id="sonosSonostop">
 
+            <div class="stageclock" id="stageClock" aria-hidden="true"></div>
             <div class="nowplaying" id="sonosNowPlaying">
               <button class="nowplaying__fullscreen-btn" id="sonosFullscreenBtn" aria-label="Full screen"><svg class="ticon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H7.4l3.3 3.3-1.4 1.4L6 7.4V10H4zM20 20h-6v-2h2.6l-3.3-3.3 1.4-1.4 3.3 3.3V14h2z"/></svg></button>
               <div class="sleeptimer" id="sonosSleepTimerWrap">
@@ -76,6 +80,7 @@
                 </button>
               </div>
               <div class="nowplaying__art nowplaying__art--icon" id="sonosArt"></div>
+              <div class="nowplaying__record" id="sonosRecord"></div>
               <div class="nowplaying__body">
                 <div class="nowplaying__info">
                   <p class="nowplaying__eyebrow" id="sonosGroupLabel">SELECT A ROOM</p>
@@ -231,6 +236,7 @@
   <script src="js/theme.js"></script>
   <script src="js/tabs.js"></script>
   <script src="js/art.js"></script>
+  <script src="js/recordView.js"></script>
   <script src="js/volumeRail.js"></script>
   <script src="js/progressBar.js"></script>
   <script src="icons/music_services.js"></script>
