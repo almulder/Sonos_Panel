@@ -58,7 +58,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **No sudden loud volume** - Switching to a grouped room shows that group's level at once.
 - **EQ** - Bass, treble and loudness per speaker.
 - **Sleep timer** - Per room.
-- **Full Screen record player** - The Full Screen button shows a turning record with the cover as its label, the blurred cover behind it, the clock and date, and the title, progress bar and buttons beside it. Tap the record for the big cover and again for the record; each screen remembers the pick. Tap anywhere else to go back.
+- **Full Screen record player** - The Full Screen button shows a slowly turning record with the cover as its label, the blurred cover behind it, the clock and date, and the title, progress bar and buttons beside it. Tap the record for the big cover and again for the record; each screen remembers the pick. Tap anywhere else to go back.
 - **Now playing** - Cover, song, artist and the exact source, such as `Pandora - Juicy M Radio - Albert's Favorites`.
 - **Up Next** - The next song under the progress bar for queues and playlists (S2 systems).
 - **Artwork fallback** - The song's cover, then the station's art, then the service's icon.

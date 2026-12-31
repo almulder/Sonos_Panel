@@ -3,6 +3,16 @@
 The plain-words list of what each release added or fixed. Newest first. Everything the panel can do today is in
 [FEATURES.md](FEATURES.md).
 
+## 0.25.1 · Dec 30, 2026
+
+- **A smoother record:** it now turns once every 6 seconds instead of every
+  1.8, so the label moves in small steps instead of jumps on a slow tablet.
+  It still speeds up when a song starts and coasts to a stop on pause
+- **Less for the tablet to draw while the record turns,** from Skypane's
+  lighter version of it: the blurred background is solid and exactly screen
+  size, the tonearm's layer is cut to the arm, and the progress bar moves
+  without redrawing what's around it
+
 ## 0.25.0 · Dec 30, 2026
 
 - **A record player for Full Screen and the screensaver:** a turning record

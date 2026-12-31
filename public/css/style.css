@@ -990,10 +990,15 @@ button {
   top: 0;
   height: 100%;
   border-radius: 3px;
-  width: 0%;
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: 0 50%;
   background: var(--accent);
-  border-radius: 3px;
 }
+/* Full screen: the times and the bar a small layer of their own, so the
+   change each second repaints only that strip, not what's around the
+   turning record. */
+.sonostop--stage .progress { will-change: transform; }
 
 .progress__shuffle,
 .progress__repeat,
@@ -2922,11 +2927,10 @@ html.phone .queuepanel__rowbtn--move { display: none; }
 .rv.is-tappable { cursor: pointer; }
 .rv__bg {
   position: fixed;
-  top: -12%;
-  left: -12%;
-  width: 124%;
-  height: 124%;
-  opacity: 0.55;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
   will-change: transform, opacity;
   transition: opacity 0.6s ease;
@@ -2960,11 +2964,17 @@ html.phone .queuepanel__rowbtn--move { display: none; }
 .np-ra6 { fill: none; stroke: #f4f1ea; stroke-width: 0.9; }
 .np-ra7 { fill: none; stroke: #b9b6c6; stroke-width: 0.7; stroke-linecap: round; }
 .np-ra4 { fill: none; stroke: rgba(0, 0, 0, 0.3); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-.np-rd { animation: np-spin 1.8s linear infinite; animation-play-state: paused; }
+/* One turn in 6 s (a real record takes 1.8 s): each frame moves the label
+   and the light streaks a third as far, so a slow tablet shows no jumps. */
+.np-rd { animation: np-spin 6s linear infinite; animation-play-state: paused; }
 .np.on .np-rd { animation-play-state: running; }
-.np-rw { will-change: transform; transform: rotate(120deg); transition: transform 1.2s cubic-bezier(0.333, 0.667, 0.667, 1); }
+/* Start and stop: 60 degrees in 2 s, its first speed the same as the spin's
+   (60 degrees a second), so it speeds up and coasts with no jerk. */
+.np-rw { will-change: transform; transform: rotate(60deg); transition: transform 2s cubic-bezier(0.333, 0.667, 0.667, 1); }
 .np.on .np-rw { transform: rotate(0deg); }
-.np-ra { transform-origin: 86% 13%; transform: rotate(-38deg); transition: transform 0.9s cubic-bezier(0.4, 0, 0.2, 1); }
+/* The arm's layer: just the arm's corner of the record (its SVG viewBox
+   60 0 40 66), not a second layer the whole record's size. */
+.np-ra { left: 60%; width: 40%; height: 66%; transform-origin: 65% 19.7%; transform: rotate(-38deg); transition: transform 0.9s cubic-bezier(0.4, 0, 0.2, 1); }
 .np.on .np-ra { transform: rotate(-14deg); } /* the needle in the middle of the grooves */
 /* Under the screensaver, the full-screen record isn't seen: it stops. */
 html.saver-on .sonostop .np-rd { animation-play-state: paused; }

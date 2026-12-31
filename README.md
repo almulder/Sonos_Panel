@@ -93,8 +93,8 @@ The short version:
 Every release is in the [changelog](CHANGELOG.md), newest first, in plain words. From now on, whenever a new version
 ships, both the [changelog](CHANGELOG.md) and the [feature list](FEATURES.md) are updated with it.
 
-Latest: **0.25.0** (Dec 30, 2026): a record player for Full Screen and the screensaver, with the cover as its
-label and the blurred cover behind it.
+Latest: **0.25.1** (Dec 30, 2026): the Full Screen and screensaver record turns slower and smoother on older
+tablets.
 
 ## Quick start (Docker)
 

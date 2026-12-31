@@ -12,8 +12,12 @@
 //   - the light (.np-rs) stands still over the turning record
 //   - start and stop: the wrapper (.np-rw) turns 120 degrees in 1.2 s with
 //     the spin, so it speeds up and coasts (class "on" = playing)
-//   - the background is drawn once per cover into a 64x40 canvas and
-//     stretched; a live CSS blur would be worked out again every frame
+//   - the background is drawn once per cover into a 64x40 canvas, solid
+//     (its dimming drawn in), and stretched; a live CSS blur or a
+//     see-through layer would be worked out again every frame
+//   - one turn in 6 s, not a real record's 1.8 s: smaller steps per frame
+//   - the arm's layer is cut to the arm, not the whole record's size
+//   (the lighter drawing from Skypane 3.1.150/3.1.151)
 //   - a cover shows only after it loaded, so a broken one never leaves an
 //     empty box; until then (or with no cover) the record has a plain label.
 
@@ -30,17 +34,19 @@ const RecordView = (() => {
     + '<path d="M47 14.5a38.5 38.5 0 0 1 33 18.7M20.5 72a32.6 32.6 0 0 0 17 12.2M68 71a27.8 27.8 0 0 1-9 7.2M25 45.5a23.2 23.2 0 0 1 8-11" class="np-rm"/>'
     + '<circle cx="47" cy="53" r="15" class="np-rl"/><circle cx="47" cy="53" r="12.8" class="np-rl1"/>'
     + '<path d="M39.5 45.2h15M41.8 48h10.4M40.5 60h5M48.5 60h5M42.5 62.8h9" class="np-rl3"/></svg><i class="np-rc"></i></div></div>'
-    + '<i class="np-rs"></i><i class="np-rh"></i><svg class="np-ra" viewBox="0 0 100 100"><path d="M88.6 9.2L76 49.4l-7 7.4" class="np-ra4"/><circle cx="86" cy="13" r="6.6" class="np-ra0"/>'
+    + '<i class="np-rs"></i><i class="np-rh"></i><svg class="np-ra" viewBox="60 0 40 66"><path d="M88.6 9.2L76 49.4l-7 7.4" class="np-ra4"/><circle cx="86" cy="13" r="6.6" class="np-ra0"/>'
     + '<path d="M86 13L88.6 5.6" class="np-ra5"/><path d="M86 13L74.4 47.2l-4.2 4.6" class="np-ra2"/><circle cx="86" cy="13" r="3" class="np-ra1"/>'
     + '<g transform="rotate(42 70.2 51.8)"><rect x="67.9" y="50.4" width="4.6" height="8.4" rx="1" class="np-ra3"/><path d="M69.2 58.2h2" class="np-ra6"/><path d="M72.4 52.2l2.6-.9" class="np-ra7"/></g></svg>';
 
   // The blurred cover: drawn once into a tiny canvas, then stretched by CSS.
   function drawBlur(cv, img) {
-    const x = cv.getContext && cv.getContext('2d');
+    const x = cv.getContext && cv.getContext('2d', { alpha: false });
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     if (!x || !w || !h) return;
-    const k = Math.max(cv.width / w, cv.height / h) * 1.15;
+    // Drawn larger inside the canvas (not a canvas larger than the screen):
+    // the blur's soft edges fall outside it.
+    const k = Math.max(cv.width / w, cv.height / h) * 1.4;
     const W = w * k;
     const D = h * k;
     x.imageSmoothingEnabled = true;
@@ -55,6 +61,11 @@ const RecordView = (() => {
     x.fillStyle = '#a8a8a8';
     x.fillRect(0, 0, cv.width, cv.height);
     x.globalCompositeOperation = 'source-over';
+    // Its dimming drawn in too (it was opacity 0.55 in CSS): a solid picture
+    // the tablet just copies, instead of a see-through one it has to blend
+    // with the page under it on every frame of the turning record.
+    x.fillStyle = 'rgba(7, 6, 15, 0.45)';
+    x.fillRect(0, 0, cv.width, cv.height);
   }
 
   function mk(tag, cls) {

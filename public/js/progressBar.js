@@ -23,10 +23,15 @@ function createProgressBar({ elapsedEl, remainingEl, fillEl, trackEl, onSeek }) 
 
   function render() {
     const at = dragged === null ? position : dragged;
-    elapsedEl.textContent = formatTime(at);
-    remainingEl.textContent = duration > 0 ? `-${formatTime(duration - at)}` : '-0:00';
-    const pct = duration > 0 ? Math.min(100, (at / duration) * 100) : 0;
-    fillEl.style.width = `${pct}%`;
+    // Only what changed is written, and the bar moves by transform: no
+    // layout, and only the small strip is drawn again.
+    const el = formatTime(at);
+    const rem = duration > 0 ? `-${formatTime(duration - at)}` : '-0:00';
+    if (elapsedEl.textContent !== el) elapsedEl.textContent = el;
+    if (remainingEl.textContent !== rem) remainingEl.textContent = rem;
+    const part = duration > 0 ? Math.min(1, at / duration) : 0;
+    const tf = `scaleX(${part.toFixed(4)})`;
+    if (fillEl.style.transform !== tf) fillEl.style.transform = tf;
     if (trackEl) trackEl.classList.toggle('is-seekable', duration > 0);
   }
 
