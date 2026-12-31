@@ -23,12 +23,15 @@
   sonosSonostop.insertBefore(stageRecord.bg, sonosSonostop.firstChild);
   const stageClockEl = document.getElementById('stageClock');
   let stageTimer = null;
+  let stageClockHtml = '';
   function updateStage() {
+    // Under the screensaver or with the screen off nobody sees it; it
+    // catches up within half a second of being shown again.
+    if (document.hidden || document.documentElement.classList.contains('saver-on')) return;
     const snap = SonosView.getNowPlayingSnapshot();
     stageRecord.set(snap.albumArtUrl || null, snap.shownPlaying);
-    const c = RecordView.clockText();
-    const html = `${c.time}<span>${c.date}</span>`;
-    if (stageClockEl.innerHTML !== html) stageClockEl.innerHTML = html;
+    const html = RecordView.clockText().html;
+    if (stageClockHtml !== html) { stageClockHtml = html; stageClockEl.innerHTML = html; }
   }
 
   function enterFullscreen() {

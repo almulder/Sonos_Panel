@@ -3,6 +3,27 @@
 The plain-words list of what each release added or fixed. Newest first. Everything the panel can do today is in
 [FEATURES.md](FEATURES.md).
 
+## 0.25.2 · Dec 31, 2026
+
+Lighter on the tablets and the server; nothing looks or works differently.
+
+- **Covers load at a fitting size:** the now-playing cover, Full Screen and
+  the screensaver share one 640-pixel copy instead of each loading the
+  full-size file (some are 3000 pixels and tens of megabytes once opened).
+  The background colour is read from a small copy
+- **The rings screensaver is drawn by the graphics chip,** not redrawn by
+  the processor every frame all night
+- **Under the screensaver, the page isn't drawn at all,** and Full Screen's
+  clock and record stop updating until it wakes
+- **A screen that's off or hidden** no longer asks for the song every
+  10 seconds; it catches up as soon as it's shown
+- Smaller things: the clock is worked out once a minute, the play button
+  is drawn only when it changes
+- **Server:** Docker's health check no longer starts a second Node every
+  minute, memory pools are capped (`MALLOC_ARENA_MAX=2`), covers are no
+  longer hashed on every request, and the music folder check is kept for
+  5 seconds instead of asked on every song
+
 ## 0.25.1 · Dec 30, 2026
 
 - **A smoother record:** it now turns once every 6 seconds instead of every

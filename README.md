@@ -93,8 +93,8 @@ The short version:
 Every release is in the [changelog](CHANGELOG.md), newest first, in plain words. From now on, whenever a new version
 ships, both the [changelog](CHANGELOG.md) and the [feature list](FEATURES.md) are updated with it.
 
-Latest: **0.25.1** (Dec 30, 2026): the Full Screen and screensaver record turns slower and smoother on older
-tablets.
+Latest: **0.25.2** (Dec 31, 2026): lighter on tablets and the server: covers at a fitting size, the rings
+screensaver drawn by the graphics chip, nothing drawn under the screensaver, and a lighter health check.
 
 ## Quick start (Docker)
 

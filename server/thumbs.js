@@ -16,7 +16,8 @@ const transcoder = require('./transcoder');
 
 const DIR = path.join(process.env.DATA_DIR || path.join(__dirname, '..', 'data'), 'thumbs');
 // Only these, so nobody can fill the disk by asking for every size.
-const WIDTHS = [160, 480];
+// 640: the now-playing card, Full Screen's record and the screensaver.
+const WIDTHS = [160, 480, 640];
 const CAP_BYTES = 400 * 1024 * 1024;
 const TIMEOUT_MS = 10000;
 const MAX_CONCURRENT = 3;

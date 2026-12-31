@@ -165,12 +165,20 @@ function isDiscFolder(key) {
 // simply doesn't exist, and everything here degrades to "disabled"
 // rather than erroring. Checked live (not cached at require-time) so a
 // fixed mount doesn't need an app restart to be noticed.
+// Kept for 5 s: it's asked on every song, cover and stream request, and a
+// stat on a network share can be slow.
+let enabledAt = 0;
+let enabledWas = false;
 function isEnabled() {
+  const now = Date.now();
+  if (now - enabledAt < 5000) return enabledWas;
   try {
-    return fs.statSync(MUSIC_DIR).isDirectory();
+    enabledWas = fs.statSync(MUSIC_DIR).isDirectory();
   } catch (err) {
-    return false;
+    enabledWas = false;
   }
+  enabledAt = now;
+  return enabledWas;
 }
 
 // ---------------------------------------------------------------------

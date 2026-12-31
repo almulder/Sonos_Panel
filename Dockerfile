@@ -31,6 +31,9 @@ ENV NODE_ENV=production
 # File reads run on these threads. A library scan can keep Node's usual four
 # busy, and the songs being streamed to the speakers need some too.
 ENV UV_THREADPOOL_SIZE=12
+# With that many threads glibc keeps a memory pool per thread, and freed
+# memory stays spread over them: two pools keep the resident size down.
+ENV MALLOC_ARENA_MAX=2
 ENV PORT=3000
 # Accent color (hex) used throughout the UI and the idle screensaver's
 # color-cycle animation. Override to customize -- see README.md.
@@ -79,8 +82,9 @@ ENV PLEX_TOKEN=""
 ENV PLEX_PATH_PREFIX=""
 EXPOSE 3000
 
-# Shows in Docker/Unraid whether the panel answers.
+# Shows in Docker/Unraid whether the panel answers. Asked by bash itself,
+# not a second Node started every minute (tens of MB each time).
 HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
-    CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT||3000}/api/config`).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${PORT:-3000} && printf 'GET /api/config HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
 
 CMD ["node", "server/index.js"]

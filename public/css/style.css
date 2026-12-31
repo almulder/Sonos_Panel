@@ -1542,6 +1542,9 @@ button {
   opacity: 1;
   pointer-events: auto;
 }
+/* Once the screensaver has faded in, the page under it isn't drawn. */
+html.saver-covered .app > .body,
+html.saver-covered .app > .tabbar { visibility: hidden; }
 
 /* Something playing: the record player (recordView.js) with the room,
    title and artist beside it and the clock in the corner, the blurred
@@ -1650,25 +1653,33 @@ button {
   display: flex;
 }
 
+/* The rings are plain round boxes, not SVG circles: Chrome moves a box's
+   transform and opacity on the graphics chip, but redraws an SVG circle's on
+   the processor for every frame, all night. Sizes as the old 240-unit
+   drawing (radius 24/52/80/108, line 2). The colour drifts on the holder
+   only, its rings take it (currentColor). */
 .screensaver__ringsSvg {
+  position: relative;
   width: min(50vw, 50vh, 320px);
   height: min(50vw, 50vh, 320px);
-  overflow: visible;
+  color: var(--amber);
+  animation: screensaver-colorcycle 36s ease-in-out infinite;
 }
 .screensaver__ring {
-  fill: none;
-  stroke: var(--amber);
-  stroke-width: 2;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  box-sizing: border-box;
+  border: calc(min(50vw, 50vh, 320px) / 120) solid currentColor;
+  border-radius: 50%;
   opacity: 0;
-  transform-origin: 120px 120px;
-  animation:
-    screensaver-ripple 3.6s ease-out infinite,
-    screensaver-colorcycle 36s ease-in-out infinite;
+  will-change: transform, opacity;
+  animation: screensaver-ripple 3.6s ease-out infinite;
 }
-.screensaver__ring--1 { animation-delay: 0s, 0s; }
-.screensaver__ring--2 { animation-delay: 0.5s, 0s; }
-.screensaver__ring--3 { animation-delay: 1s, 0s; }
-.screensaver__ring--4 { animation-delay: 1.5s, 0s; }
+.screensaver__ring--1 { width: 20.83%; height: 20.83%; margin: -10.42% 0 0 -10.42%; animation-delay: 0s; }
+.screensaver__ring--2 { width: 44.17%; height: 44.17%; margin: -22.08% 0 0 -22.08%; animation-delay: 0.5s; }
+.screensaver__ring--3 { width: 67.5%; height: 67.5%; margin: -33.75% 0 0 -33.75%; animation-delay: 1s; }
+.screensaver__ring--4 { width: 90.83%; height: 90.83%; margin: -45.42% 0 0 -45.42%; animation-delay: 1.5s; }
 
 @keyframes screensaver-ripple {
   0% { opacity: 0; transform: scale(0.6); }
@@ -1687,13 +1698,13 @@ button {
    /api/theme endpoint) -- edit theme.js's applyScreensaverCycle(), not
    these values, to change the actual behavior users see. */
 @keyframes screensaver-colorcycle {
-  0%, 14% { stroke: #9c3a2a; }
-  17%, 31% { stroke: #c4622f; }
-  34%, 48% { stroke: #b8923a; }
-  51%, 65% { stroke: #1f6b73; }
-  68%, 82% { stroke: #3fa9c9; }
-  85%, 99% { stroke: #25505e; }
-  100% { stroke: #9c3a2a; }
+  0%, 14% { color: #9c3a2a; }
+  17%, 31% { color: #c4622f; }
+  34%, 48% { color: #b8923a; }
+  51%, 65% { color: #1f6b73; }
+  68%, 82% { color: #3fa9c9; }
+  85%, 99% { color: #25505e; }
+  100% { color: #9c3a2a; }
 }
 
 .screensaver__ringsLabel {

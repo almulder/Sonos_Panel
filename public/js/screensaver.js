@@ -63,6 +63,7 @@ const Screensaver = (() => {
     if (el.textContent !== text) el.textContent = text;
   }
 
+  let clockHtml = '';
   function applyContent() {
     const content = computeDesiredContent();
 
@@ -73,9 +74,8 @@ const Screensaver = (() => {
       setText(titleEl, content.title || '');
       setText(artistEl, content.artist || '');
       saverRecord.set(content.art || null, true);
-      const c = RecordView.clockText();
-      const html = `${c.time}<span>${c.date}</span>`;
-      if (clockEl.innerHTML !== html) clockEl.innerHTML = html;
+      const html = RecordView.clockText().html;
+      if (clockHtml !== html) { clockHtml = html; clockEl.innerHTML = html; }
     } else {
       saverRecord.set(saverRecord.url, false);
       overlay.classList.add('is-rings');
@@ -127,11 +127,18 @@ const Screensaver = (() => {
     // Keeps track/artist current while showing, and lets it switch
     // between record/rings if playback starts or stops mid-screensaver.
     contentInterval = setInterval(applyContent, CONTENT_REFRESH_MS);
+    // Once it has faded in, the page under it isn't drawn at all (it stays
+    // laid out, scrolled and loaded as it was).
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => { if (active) document.documentElement.classList.add('saver-covered'); }, 700);
   }
+  let hideTimer = null;
 
   function deactivate() {
     if (!active) return;
     active = false;
+    clearTimeout(hideTimer);
+    document.documentElement.classList.remove('saver-covered');
     overlay.classList.remove('is-active', 'is-record', 'is-rings');
     document.documentElement.classList.remove('saver-on');
     saverRecord.set(saverRecord.url, false);

@@ -88,13 +88,13 @@ const Theme = (() => {
     const stops = [dark, mid, bright, mid, dark, mid];
 
     const css = `@keyframes screensaver-colorcycle {
-      0%, 14% { stroke: ${stops[0]}; }
-      17%, 31% { stroke: ${stops[1]}; }
-      34%, 48% { stroke: ${stops[2]}; }
-      51%, 65% { stroke: ${stops[3]}; }
-      68%, 82% { stroke: ${stops[4]}; }
-      85%, 99% { stroke: ${stops[5]}; }
-      100% { stroke: ${stops[0]}; }
+      0%, 14% { color: ${stops[0]}; }
+      17%, 31% { color: ${stops[1]}; }
+      34%, 48% { color: ${stops[2]}; }
+      51%, 65% { color: ${stops[3]}; }
+      68%, 82% { color: ${stops[4]}; }
+      85%, 99% { color: ${stops[5]}; }
+      100% { color: ${stops[0]}; }
     }`;
 
     let styleEl = document.getElementById('themeColorCycle');

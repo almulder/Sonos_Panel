@@ -152,12 +152,20 @@ const RecordView = (() => {
   }
 
   // The clock and date in the corner of both views.
+  // Worked out once a minute (it shows minutes only), not on every call.
+  let clockMinute = -1;
+  let clockCache = null;
   function clockText() {
+    const minute = Math.floor(Date.now() / 60000);
+    if (minute === clockMinute && clockCache) return clockCache;
     const d = new Date();
-    return {
+    clockMinute = minute;
+    clockCache = {
       time: d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
       date: d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })
     };
+    clockCache.html = `${clockCache.time}<span>${clockCache.date}</span>`;
+    return clockCache;
   }
 
   return { create, clockText };

@@ -1435,6 +1435,11 @@ const SonosView = (() => {
     clearTimeout(nowPlayingDebounceTimer);
     nowPlayingDebounceTimer = setTimeout(refreshNowPlaying, delayMs);
   }
+  // A hidden page skips the 10 s safety-net lookup (below); shown again, it
+  // looks at once.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleNowPlayingRefresh(0);
+  });
 
   // Optimistic play/pause: the button flips on tap. Pandora and other
   // streams sit in TRANSITIONING (reported as not playing) for several
@@ -1464,8 +1469,11 @@ const SonosView = (() => {
   // until the speaker answers.
   const nowPlayingByRoom = new Map();
 
+  let drawnPlaying = null;
   function setPlayButton(playing) {
     currentlyPlaying = playing;
+    if (drawnPlaying === playing) return; // the same icon: not drawn again
+    drawnPlaying = playing;
     // Drawn icons, not the ⏸/▶ text symbols: older Android fonts
     // (Chrome 95 on Android 5) have no glyph for them and show nothing.
     playPauseBtn.innerHTML = '<svg class="ticon" viewBox="0 0 24 24" aria-hidden="true"><path d="' +
@@ -1540,7 +1548,9 @@ const SonosView = (() => {
     setPlayButton(pending ? pending.playing : reportedPlaying);
 
     if (track && track.albumArtUrl) {
-      artEl.style.backgroundImage = `url("${track.albumArtUrl}")`;
+      // A 640 px copy, the same one Full Screen and the screensaver use: one
+      // download and one decoded picture, not the full-size file twice.
+      artEl.style.backgroundImage = `url("${Art.small(track.albumArtUrl, 640)}")`;
       artEl.style.backgroundSize = 'cover';
       artEl.style.backgroundRepeat = '';
       artEl.style.backgroundPosition = '';
@@ -1598,6 +1608,8 @@ const SonosView = (() => {
     // Only ask for CORS on foreign hosts: many internet art hosts send no
     // CORS headers, in which case the load fails and we simply get no glow.
     if (crossOrigin) img.crossOrigin = 'anonymous';
+    // Its colour is read from a 20 x 20 sample: a small copy does as well.
+    src = Art.small(src, 160);
     img.onload = () => {
       // decode() first so a big folder.jpg decodes off the main thread
       // instead of inside drawImage.
@@ -3241,7 +3253,8 @@ const SonosView = (() => {
       const focused = rooms.find((r) => r.name === focusedRoom);
       const disagrees = focused && lastNowPlayingTrack && !!focused.playing !== !!lastNowPlayingTrack.playing;
       if (disagrees && !pendingPlayStateFor(focusedRoom)) scheduleNowPlayingRefresh(500);
-      else if (Date.now() - lastNowPlayingRenderAt > 10000) scheduleNowPlayingRefresh(0);
+      // (not while the screen is off or the page hidden: it catches up when shown)
+      else if (!document.hidden && Date.now() - lastNowPlayingRenderAt > 10000) scheduleNowPlayingRefresh(0);
       if (!changed && !moved) return;
       render();
       updateGroupLabel();

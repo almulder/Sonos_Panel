@@ -27,7 +27,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **Windows, no Docker** - Runs directly on any always-on Windows PC with Node.js 20 or newer, with a start file and keep-running steps.
 - **Releases and test builds** - `:latest` changes only with releases; `:dev` is built from the `develop` branch for trying work in progress.
 - **"New version available" banner** - After an update, open screens show a bar to reload; it never reloads by itself. An update also loads the next time the screensaver starts.
-- **Health check** - Docker can see when the panel stops answering. A new version is started once as a test before it's published.
+- **Health check** - Docker can see when the panel stops answering (a light check, no second program started). A new version is started once as a test before it's published.
 - **Version in view** - The running version shows in the lower-left corner.
 - **Clean shutdown** - The server drops its speaker subscriptions when it stops, so restarts leave nothing behind.
 
@@ -105,7 +105,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 - **Letter buckets** - Ignore "The" and accents.
 - **Folders** - Albums in "CD 1" and "CD 2" folders can be queued as one album.
 - **Shuffle on artists and genres** - Plays a random mix of all their songs.
-- **Covers** - From folder images or embedded tags, cached and self-healing; multi-disc albums use the cover from the folder above. Covers load small and only when in view.
+- **Covers** - From folder images or embedded tags, cached and self-healing; multi-disc albums use the cover from the folder above. Covers load small and only when in view; now playing, Full Screen and the screensaver share one 640-pixel copy.
 - **Fast lists** - "Load more" adds to a list instead of drawing it again; albums and artists open quickly in big libraries.
 - **Scanner** - The first scan takes minutes; later scans only read changed files. Scheduled rescans with `RESCAN_SCHEDULE`. No scan at a restart if the last one was under 6 hours ago.
 - **Safe scans** - A missing share, or a scan that finds far less music than before, changes nothing and says so; passing disk problems don't drop songs.
@@ -135,7 +135,7 @@ Sonos Panel is a touchscreen web app for running a whole-house Sonos system from
 ## Panel extras
 
 - **Passcode lock** - An optional 4-digit code (`PASSCODE`) for structural changes: playlists, account names and groups. Playback, volume and the queue stay open for guests. Re-locks after 60 seconds; waits a minute after 5 wrong codes.
-- **Screensaver** - After `SCREENSAVER_TIMEOUT_SECONDS` (10 minutes, 0 for never; an hour with an extra tab open): the record player with the room, song, artist and album, the clock and the blurred cover behind it, or color-cycling rings when nothing plays. The touch that wakes it doesn't press what's under it.
+- **Screensaver** - After `SCREENSAVER_TIMEOUT_SECONDS` (10 minutes, 0 for never; an hour with an extra tab open): the record player with the room, song, artist and album, the clock and the blurred cover behind it, or color-cycling rings when nothing plays. The touch that wakes it doesn't press what's under it. While it shows, the page under it isn't drawn.
 - **Extra tabs** - Up to 3 tabs beside Sonos, each embedding another page on your network (Home Assistant, Hubitat, cameras), with their own title, icon and color.
 - **Pull down to refresh** - Drag down from the top edge to reload, with no browser bars needed.
 - **Theme color** - `THEME_COLOR` sets the highlight color; on Unraid it's the Theme Color field.

@@ -612,7 +612,14 @@ async function handleRequest(req, res) {
     }
     res.setHeader('Cache-Control', entry.source === 'local' ? 'public, max-age=3600' : BROWSER_CACHE_HEADER);
     res.setHeader('X-Art-Cache', entry.source);
-    const small = await thumbs.get(`${parsed.key}\n${hashKey(entry.buf)}`, thumbs.widthOf(req.query), () => entry.buf);
+    // The picture is hashed only when a small copy is asked for, and once
+    // per cached picture, not on every request.
+    const width = thumbs.widthOf(req.query);
+    let small = null;
+    if (width) {
+      if (!entry.hash) entry.hash = hashKey(entry.buf);
+      small = await thumbs.get(`${parsed.key}\n${entry.hash}`, width, () => entry.buf);
+    }
     if (small) {
       return res.sendFile(small, { dotfiles: 'allow', cacheControl: false }, (err) => {
         if (!err || res.headersSent) return;
